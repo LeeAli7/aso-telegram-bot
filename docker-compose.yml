@@ -1,0 +1,19 @@
+services:
+  ai-bot:
+    build: .
+    container_name: ai-telegram-bot
+    restart: unless-stopped
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+      - OWNER_ID=${OWNER_ID}
+      - ENCRYPTION_SECRET_KEY=${ENCRYPTION_SECRET_KEY}
+      - GROUP_TARGET_NAMES=${GROUP_TARGET_NAMES:-jack,ken}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    networks:
+      - ai-bot-network
+
+networks:
+  ai-bot-network:
+    driver: bridge

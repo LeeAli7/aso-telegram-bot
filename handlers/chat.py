@@ -1,0 +1,747 @@
+from aiogram import Router, F
+from aiogram.types import Message
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+import asyncio
+import time
+import re
+
+from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse
+from keyboards.menus import main_menu
+from services.ai_client import send_message
+from handlers.common import get_or_create_user, is_reasoning_enabled
+from utils.name_detector import GroupMentionDetector
+
+router = Router()
+mention_detector = GroupMentionDetector()
+
+# Флаги отмены генерации: user_id → True
+_cancel_flags: dict[int, bool] = {}
+
+# Плейсхолдеры для защиты блоков при конвертации
+_PLACEHOLDER_PATTERNS = [
+    (re.compile(r'```(?:\w*\n)?[\s\S]*?```'), '@@CODEBLOCK@@'),
+    (re.compile(r'`([^`]+)`'), '@@INLINECODE@@'),
+    (re.compile(r'\$\$[\s\S]*?\$\$'), '@@MATHBLOCK@@'),
+    (re.compile(r'\$[^\$\n]+\$'), '@@MATHINLINE@@'),
+    (re.compile(r'\\\[[\s\S]*?\\\]'), '@@MATHBLOCK@@'),
+    (re.compile(r'\\\([^\n]+\\\)'), '@@MATHINLINE@@'),
+]
+
+# Шаблоны для конвертации Markdown → HTML (только на границах слов)
+_RE_BOLD = re.compile(r'(?<!\w)\*\*(?!\s)(.+?)(?<!\s)\*\*(?!\w)')
+_RE_ITALIC = re.compile(r'(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)')
+_RE_UNDERLINE = re.compile(r'(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)')
+
+
+def _escape_html(text: str) -> str:
+    """Экранирует HTML-сущности."""
+    text = text.replace('&', '&amp;')
+    text = text.replace('<', '&lt;')
+    text = text.replace('>', '&gt;')
+    return text
+
+
+# ═══════════════════════════════════════════════════════════════
+# Конвертация LaTeX-формул в читаемый текст (Telegram не умеет LaTeX)
+# ═══════════════════════════════════════════════════════════════
+
+# LaTeX-команды → Unicode.  Паттерны с двойным слешем, чтобы re не ругалось
+# (одинарный \\d, \\s, \\b, \\c и т.п. — это спецсимволы regex)
+_LATEX_UNICODE = [
+    # Операторы
+    (r'\\times', '×'), (r'\\cdot', '·'), (r'\\div', '÷'), (r'\\pm', '±'),
+    (r'\\mp', '∓'), (r'\\ast', '*'), (r'\\star', '⋆'),
+    # Отношения
+    (r'\\leq', '≤'), (r'\\ge', '≥'), (r'\\geq', '≥'), (r'\\le', '≤'),
+    (r'\\neq', '≠'), (r'\\approx', '≈'), (r'\\equiv', '≡'),
+    (r'\\sim', '∼'), (r'\\simeq', '≃'), (r'\\propto', '∝'),
+    (r'\\ll', '≪'), (r'\\gg', '≫'), (r'\\to', '→'),
+    (r'\\Rightarrow', '⇒'), (r'\\implies', '⇒'),
+    (r'\\leftarrow', '←'), (r'\\Leftrightarrow', '⇔'),
+    # Греческие
+    (r'\\alpha', 'α'), (r'\\beta', 'β'), (r'\\gamma', 'γ'), (r'\\delta', 'δ'),
+    (r'\\epsilon', 'ε'), (r'\\varepsilon', 'ε'), (r'\\zeta', 'ζ'),
+    (r'\\eta', 'η'), (r'\\theta', 'θ'), (r'\\vartheta', 'ϑ'),
+    (r'\\iota', 'ι'), (r'\\kappa', 'κ'), (r'\\lambda', 'λ'),
+    (r'\\mu', 'μ'), (r'\\nu', 'ν'), (r'\\xi', 'ξ'), (r'\\pi', 'π'),
+    (r'\\varpi', 'ϖ'), (r'\\rho', 'ρ'), (r'\\varrho', 'ϱ'),
+    (r'\\sigma', 'σ'), (r'\\varsigma', 'ς'), (r'\\tau', 'τ'),
+    (r'\\upsilon', 'υ'), (r'\\phi', 'φ'), (r'\\varphi', 'φ'),
+    (r'\\chi', 'χ'), (r'\\psi', 'ψ'), (r'\\omega', 'ω'),
+    (r'\\Gamma', 'Γ'), (r'\\Delta', 'Δ'), (r'\\Theta', 'Θ'),
+    (r'\\Lambda', 'Λ'), (r'\\Xi', 'Ξ'), (r'\\Pi', 'Π'),
+    (r'\\Sigma', 'Σ'), (r'\\Upsilon', 'ϒ'), (r'\\Phi', 'Φ'),
+    (r'\\Psi', 'Ψ'), (r'\\Omega', 'Ω'),
+    # Специальные
+    (r'\\infty', '∞'), (r'\\partial', '∂'), (r'\\nabla', '∇'),
+    (r'\\degree', '°'), (r'\\circ', '°'), (r'\\angle', '∠'),
+    (r'\\triangle', '△'), (r'\\square', '□'),
+    (r'\\ldots', '…'), (r'\\cdots', '⋯'), (r'\\vdots', '⋮'),
+    (r'\\ddots', '⋱'), (r'\\sum', 'Σ'), (r'\\prod', 'Π'),
+    (r'\\int', '∫'), (r'\\oint', '∮'),
+    (r'\\forall', '∀'), (r'\\exists', '∃'), (r'\\in', '∈'),
+    (r'\\notin', '∉'), (r'\\subset', '⊂'), (r'\\supset', '⊃'),
+    (r'\\subseteq', '⊆'), (r'\\supseteq', '⊇'), (r'\\cap', '∩'),
+    (r'\\cup', '∪'), (r'\\emptyset', '∅'), (r'\\varnothing', '∅'),
+    # Стрелки
+    (r'\\uparrow', '↑'), (r'\\downarrow', '↓'), (r'\\mapsto', '↦'),
+    # Разное
+    (r'\\langle', '⟨'), (r'\\rangle', '⟩'), (r'\\\|', '∥'),
+]
+
+# Строки, которые должны обработаться ДО Unicode-замен
+_LATEX_REPLACE_SIMPLE = [
+    (r'\\{', '{'), (r'\\}', '}'),  # braces
+    (r'\\_', '_'), (r'\\^', '^'),  # sub/superscript escapes
+    (r'\\#', '#'), (r'\\%', '%'),  # other escapes
+    (r'\\&', '&'),
+]
+
+
+def _render_math(text: str) -> str:
+    """Превращает LaTeX-формулу в читаемый plain-текст для Telegram."""
+    if not text:
+        return text
+
+    result = text
+
+    # 1. Снимаем block-делимитеры: $$...$$  \[...\]  \(...\)  $...$
+    result = re.sub(r'\$\$(.+?)\$\$', r'\1', result, flags=re.DOTALL)
+    result = re.sub(r'\\\[(.+?)\\\]', r'\1', result, flags=re.DOTALL)
+    result = re.sub(r'\\\((.+?)\\\)', r'\1', result)
+    result = re.sub(r'\$(.+?)\$', r'\1', result)
+
+    # 2. \boxed{...} → 【...】
+    def _unbox(m):
+        inner = m.group(1)
+        # Рекурсивно убираем вложенные \boxed
+        inner = re.sub(r'\\boxed\s*\{(.+?)\}', _unbox, inner)
+        return f'【{inner}】'
+    result = re.sub(r'\\boxed\s*\{(.+?)\}', _unbox, result)
+
+    # 3. \text{...} → просто содержание
+    def _untext(m):
+        inner = m.group(1)
+        inner = re.sub(r'\\text\s*\{(.+?)\}', _untext, inner)
+        return inner
+    result = re.sub(r'\\text\s*\{(.+?)\}', _untext, result)
+
+    # 4. \frac{num}{den} → (num)/(den)
+    def _frac_replace(m):
+        num = m.group(1)
+        den = m.group(2)
+        return f'({num})/({den})'
+    result = re.sub(r'\\frac\s*\{(.+?)\}\s*\{(.+?)\}', _frac_replace, result)
+
+    # 5. \sqrt{...} → √(...)
+    def _sqrt_replace(m):
+        inner = m.group(1)
+        return f'√({inner})'
+    result = re.sub(r'\\sqrt\s*\{(.+?)\}', _sqrt_replace, result)
+
+    # 6. \left( ... \right) → (...)
+    result = re.sub(r'\\left\s*\(', '(', result)
+    result = re.sub(r'\\right\s*\)', ')', result)
+    result = re.sub(r'\\left\s*\[', '[', result)
+    result = re.sub(r'\\right\s*\]', ']', result)
+    result = re.sub(r'\\left\s*\{', '{', result)
+    result = re.sub(r'\\right\s*\}', '}', result)
+
+    # 7. Индексы: x^{...} → x^..., x_{...} → x_...
+    # Сначала многосимвольные в фигурных скобках
+    result = re.sub(r'\^\{([^}]+)\}', r'^\1', result)
+    result = re.sub(r'_\{([^}]+)\}', r'_\1', result)
+
+    # 8. Заменяем escape-последовательности \{ \} \_ \^ \# \% \&
+    for pattern, replacement in _LATEX_REPLACE_SIMPLE:
+        result = re.sub(pattern, replacement, result)
+
+    # 9. Команды → Unicode (греческие буквы, операторы и т.д.)
+    for pattern, replacement in _LATEX_UNICODE:
+        result = re.sub(pattern + r'(?![a-zA-Z])', replacement, result)
+
+    # 10. Убираем оставшиеся обратные слеши команд (одиночные команды без аргументов)
+    result = re.sub(r'\\([a-zA-Z]+)', r'\1', result)
+
+    # 11. Убираем пустые фигурные скобки {}
+    result = result.replace('{}', '')
+
+    # 12. Экранируем HTML-сущности (на случай < > & внутри формулы)
+    return _escape_html(result)
+
+
+def markdown_to_html(text: str) -> str:
+    """Безопасная конвертация Markdown → HTML с защитой кода и формул."""
+    if not text:
+        return text
+
+    # ── Шаг 1: защищаем уязвимые блоки ──
+    saved: list[tuple[str, str]] = []
+    for i, (pattern, tag) in enumerate(_PLACEHOLDER_PATTERNS):
+        while True:
+            m = pattern.search(text)
+            if not m:
+                break
+            key = f'{tag}{len(saved)}__'
+            saved.append((key, m.group(0)))
+            text = text[:m.start()] + key + text[m.end():]
+
+    # ── Шаг 2: экранируем HTML в оставшемся тексте ──
+    text = _escape_html(text)
+
+    # ── Шаг 3: Markdown → HTML (только на границах слов) ──
+    text = _RE_BOLD.sub(r'<b>\1</b>', text)
+    text = _RE_ITALIC.sub(r'<i>\1</i>', text)
+    text = _RE_UNDERLINE.sub(r'<u>\1</u>', text)
+
+    # ── Шаг 4: восстанавливаем защищённые блоки ──
+    for key, original in saved:
+        if '@@INLINECODE@@' in key:
+            inner = original[1:-1]  # обрезаем `
+            inner = _escape_html(inner)
+            original = f'<code>{inner}</code>'
+        elif '@@CODEBLOCK@@' in key:
+            inner = original.strip('`')
+            nl = inner.find('\n')
+            if nl > 0:
+                code_body = inner[nl + 1:]
+            else:
+                code_body = inner
+            code_body = _escape_html(code_body)
+            original = f'<pre><code>{code_body}</code></pre>'
+        elif '@@MATHBLOCK@@' in key or '@@MATHINLINE@@' in key:
+            original = _render_math(original)
+        text = text.replace(key, original)
+
+    # ── Шаг 5: зачистка оставшегося Markdown-мусора ──
+    # Заголовки #### / ### / ## / # → жирный
+    text = re.sub(r'^#{1,6}\s+(.+)$', r'<b>\1</b>', text, flags=re.MULTILINE)
+    # Строки-разделители --- → удалить
+    text = re.sub(r'^---+$', '', text, flags=re.MULTILINE)
+    # Таблицы → убрать строки с |
+    text = re.sub(r'^\|.+\|$', '', text, flags=re.MULTILINE)
+    # Схлопнуть 2+ пустых строк → 1, убрать ведущие/концевые
+    text = re.sub(r'\n{2,}', '\n\n', text)
+    text = text.strip()
+
+    return text
+
+
+async def get_active_provider(session: AsyncSession, user_id: int) -> Provider | None:
+    result = await session.execute(
+        select(Provider).where(
+            Provider.user_id == user_id,
+            Provider.is_active == True
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_history(
+    session: AsyncSession, user_id: int, provider_id: int, 
+    limit: int, chat_type: str = "dm", chat_id: int = None
+) -> list[DbMessage]:
+    query = select(DbMessage).where(
+        DbMessage.user_id == user_id,
+        DbMessage.provider_id == provider_id,
+        DbMessage.chat_type == chat_type
+    )
+    
+    # Для групповых чатов добавляем фильтрацию по chat_id
+    if chat_type == "group" and chat_id:
+        query = query.where(DbMessage.chat_id == chat_id)
+    
+    query = query.order_by(DbMessage.id.desc()).limit(limit)
+    result = await session.execute(query)
+    messages = result.scalars().all()
+    return list(reversed(messages))
+
+
+async def save_messages(
+    session: AsyncSession,
+    user_id: int,
+    provider_id: int,
+    user_text: str,
+    assistant_text: str,
+    chat_type: str = "dm",
+    chat_id: int = None,
+):
+    # Сохраняем сообщение пользователя
+    user_message = DbMessage(
+        user_id=user_id,
+        provider_id=provider_id,
+        chat_type=chat_type,
+        chat_id=chat_id,
+        role="user",
+        content=user_text,
+    )
+    session.add(user_message)
+    
+    # Сохраняем ответ ассистента
+    assistant_message = DbMessage(
+        user_id=user_id,
+        provider_id=provider_id,
+        chat_type=chat_type,
+        chat_id=chat_id,
+        role="assistant",
+        content=assistant_text,
+    )
+    session.add(assistant_message)
+    await session.commit()
+
+
+def split_text(text: str, max_len: int = 4096) -> list[str]:
+    if len(text) <= max_len:
+        return [text]
+    parts = []
+    while text:
+        parts.append(text[:max_len])
+        text = text[max_len:]
+    return parts
+
+
+def _truncate_html_safe(html_text: str, max_len: int) -> str:
+    """Обрезает HTML-текст до max_len не разрывая теги и сущности."""
+    if len(html_text) <= max_len:
+        return html_text
+    # Ищем безопасную точку: последний '<' или '&' перед max_len
+    cut = max_len
+    for ch in ('<', '&'):
+        pos = html_text.rfind(ch, 0, max_len)
+        if pos >= 0 and pos > cut - 100:
+            cut = pos
+    truncated = html_text[:cut]
+    # Убираем незавершённый тег/сущность на конце
+    truncated = re.sub(r'<[^>]*$', '', truncated)
+    truncated = re.sub(r'&[a-zA-Z0-9#]*$', '', truncated)
+    # Закрываем незакрытые теги
+    stack = []
+    for match in re.finditer(r'<(/?)(\w+)[^>]*>', truncated):
+        if match.group(1) == '/':
+            if stack and stack[-1] == match.group(2):
+                stack.pop()
+        else:
+            tag = match.group(2)
+            if tag not in ('br', 'hr', 'img', 'input', 'meta', 'link'):
+                stack.append(tag)
+    for tag in reversed(stack):
+        truncated += f'</{tag}>'
+    return truncated
+
+
+async def async_send_chunks(message: Message, text: str, delay: float = 0.4, **kwargs):
+    """Отправляет длинный текст чанками с задержкой (анти-флуд).
+    Первый чанк — HTML, остальные — plain text (безопасно при разрыве тегов)."""
+    chunks = split_text(text)
+    last_msg = None
+    for i, chunk in enumerate(chunks):
+        if i > 0:
+            await asyncio.sleep(delay)
+        if i == 0 and kwargs.get('parse_mode') == 'HTML':
+            safe = _truncate_html_safe(chunk, 4000)
+            last_msg = await message.answer(safe, **kwargs)
+        elif i > 0 and kwargs.get('parse_mode') == 'HTML':
+            # Остальные чанки — plain text
+            last_msg = await message.answer(chunk)
+        else:
+            last_msg = await message.answer(chunk, **kwargs)
+    return last_msg
+
+
+async def stream_and_display(
+    message: Message,
+    stream_gen,
+    show_reasoning: bool = True,
+) -> tuple[str, Message | None]:
+    """
+    Принимает async-генератор (content, reasoning), показывает live-обновления.
+    Если show_reasoning=True и есть «мысли» — отправляет их отдельным сообщением.
+    Возвращает (полный_текст, status_msg) — status_msg это отредактированное
+    статус-сообщение с первым чанком ответа.
+    """
+    from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
+
+    status_msg = await message.answer("🤔 <i>Думаю...</i>", parse_mode="HTML")
+
+    full_text = ""
+    full_thoughts = ""
+    last_update = time.monotonic()
+    UPDATE_INTERVAL = 1.0
+    last_text = None
+
+    async def _safe_edit(msg, text, **kwargs):
+        """edit_text с защитой от retry-after и дублирующегося текста."""
+        nonlocal last_text
+        if text == last_text:
+            return
+        for _ in range(3):
+            try:
+                await msg.edit_text(text, **kwargs)
+                last_text = text
+                return
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 0.5)
+            except TelegramBadRequest:
+                return
+
+    try:
+        async for content_chunk, reasoning_chunk in stream_gen:
+            if _cancel_flags.pop(message.from_user.id, False):
+                full_text += "\n\n⏹ [Генерация остановлена]"
+                await _safe_edit(status_msg, "⏹ Генерация остановлена.", parse_mode="HTML")
+                return full_text, status_msg
+
+            full_text += content_chunk
+            full_thoughts += reasoning_chunk
+
+            now = time.monotonic()
+            if now - last_update < UPDATE_INTERVAL:
+                continue
+
+            display = _escape_html(full_text.strip()) or "🤔 <i>Думаю...</i>"
+            await _safe_edit(status_msg, display[:4000] + " ▌", parse_mode="HTML")
+            last_update = now
+
+    except Exception as e:
+        await _safe_edit(status_msg, f"⚠️ Ошибка: {e}", parse_mode="HTML")
+        return f"⚠️ {e}", None
+
+    main_text = full_text.strip()
+    if not main_text:
+        await _safe_edit(status_msg, "⚠️ Пустой ответ от провайдера.", parse_mode="HTML")
+        return "⚠️ Пустой ответ от провайдера.", None
+
+    # Reasoning — отдельным сообщением перед ответом
+    if show_reasoning and full_thoughts.strip():
+        thoughts_text = full_thoughts.strip()
+        thoughts_html = _escape_html(thoughts_text)
+        labeled = f"💭 <i>Размышления модели:</i>\n<blockquote>{thoughts_html[:3800]}</blockquote>"
+        await asyncio.sleep(0.3)
+        try:
+            await message.answer(labeled, parse_mode="HTML")
+        except Exception:
+            await message.answer(f"💭 <i>Размышления:</i>\n{_escape_html(thoughts_text[:4000])}")
+
+    # Редактируем статус в первое сообщение ответа (вместо delete → answer)
+    html_reply = markdown_to_html(main_text)
+    first_chunk = _truncate_html_safe(html_reply, 4000)
+    await _safe_edit(status_msg, first_chunk, parse_mode="HTML")
+
+    return main_text, status_msg
+
+
+async def stream_and_send(
+    message: Message,
+    stream_gen,
+    show_reasoning: bool = True,
+) -> tuple[str, Message | None]:
+    """
+    Стримит ответ, показывает live-обновления, затем отправляет остаток чанками.
+    Возвращает (полный_текст, последнее_сообщение_бота) — всегда валидный message_id
+    для BotResponse (даже для коротких ответов, где всё влезло в status_msg).
+    """
+    reply, status_msg = await stream_and_display(message, stream_gen, show_reasoning=show_reasoning)
+    if reply.startswith("⚠️"):
+        return reply, None
+
+    html_reply = markdown_to_html(reply)
+    first_chunk = html_reply[:4000]
+    remaining = html_reply[len(first_chunk):]
+
+    if remaining:
+        last_msg = await async_send_chunks(message, remaining, delay=0.4, parse_mode="HTML")
+    else:
+        # Короткий ответ — весь в status_msg, он и есть сообщение бота
+        last_msg = status_msg
+    return reply, last_msg
+
+
+async def send_non_streaming_reply(
+    status_msg: Message,
+    reply: str,
+    parse_mode: str = "HTML",
+) -> Message | None:
+    """
+    Для не-стриминговых ответов: редактирует статус-сообщение первым чанком,
+    остальное отправляет чанками. Возвращает последнее сообщение бота.
+    """
+    from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
+
+    html_reply = markdown_to_html(reply)
+    first_chunk = html_reply[:4000]
+    remaining = html_reply[len(first_chunk):]
+
+    # Редактируем статус в первое сообщение ответа
+    for attempt in range(3):
+        try:
+            await status_msg.edit_text(_truncate_html_safe(first_chunk, 4000), parse_mode=parse_mode)
+            break
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 0.5)
+        except TelegramBadRequest:
+            await status_msg.delete()
+            return await message_safe_answer(status_msg, html_reply, parse_mode)
+
+    if remaining:
+        return await async_send_chunks(status_msg, remaining, delay=0.4, parse_mode=parse_mode)
+    return status_msg
+
+
+async def message_safe_answer(status_msg: Message, text: str, parse_mode: str) -> Message:
+    """Отправляет текст новым сообщением, разбивая на чанки при необходимости."""
+    chunks = split_text(text)
+    last_msg = None
+    for i, chunk in enumerate(chunks):
+        if i > 0:
+            await asyncio.sleep(0.4)
+        last_msg = await status_msg.answer(chunk, parse_mode=parse_mode if i == 0 else None)
+    return last_msg
+
+
+def is_bot_mentioned(message: Message, bot_username: str | None) -> bool:
+    """Проверяет, упомянут ли бот в сообщении."""
+    if not bot_username or not message.entities or not message.text:
+        return False
+    for entity in message.entities:
+        if entity.type == "mention":
+            mention = message.text[entity.offset:entity.offset + entity.length]
+            if mention.lower() == bot_username.lower():
+                return True
+    return False
+
+
+async def should_respond_in_group(message: Message, session: AsyncSession, bot_username: str | None) -> tuple[bool, int | None]:
+    """
+    Проверяет, должен ли бот ответить в группе.
+    Возвращает (should_respond, provider_owner_telegram_id).
+    provider_owner_telegram_id:
+      - число: использовать API этого пользователя
+      - None: использовать API отправителя (sender)
+    """
+    chat = message.chat
+    sender_tg_id = message.from_user.id if message.from_user else 0
+
+    # ── Проверка: реплай на сообщение бота? ──
+    is_reply_to_bot = (
+        message.reply_to_message and
+        message.reply_to_message.from_user and
+        message.reply_to_message.from_user.is_bot
+    )
+
+    if is_reply_to_bot:
+        replied_msg_id = message.reply_to_message.message_id
+        # Ищем в BotResponse — чей API использовался для того ответа
+        br_result = await session.execute(
+            select(BotResponse).where(
+                BotResponse.chat_id == chat.id,
+                BotResponse.message_id == replied_msg_id,
+            )
+        )
+        br = br_result.scalar_one_or_none()
+
+        if br:
+            # Нашли владельца API — проверяем его public_mode
+            bp_result = await session.execute(
+                select(User).where(User.id == br.user_id)
+            )
+            bp_user = bp_result.scalar_one_or_none()
+
+            if bp_user:
+                gs_result = await session.execute(
+                    select(GroupSetting).where(
+                        GroupSetting.group_id == chat.id,
+                        GroupSetting.owner_id == bp_user.id,
+                    )
+                )
+                gs = gs_result.scalar_one_or_none()
+
+                if gs and gs.public_mode:
+                    # Владелец разрешил — используем его API
+                    return True, bp_user.telegram_id
+
+        # Владелец не разрешил ИЛИ не нашли в BotResponse — пробуем API отправителя
+        sender_user = await get_or_create_user(session, sender_tg_id, message.from_user.username)
+        sp_result = await session.execute(
+            select(Provider).where(Provider.user_id == sender_user.id, Provider.is_active == True)
+        )
+        if sp_result.scalar_one_or_none():
+            return True, None  # используем API отправителя
+
+        # У отправителя нет API — ищем любого с public=ON
+        return True, await _find_public_user(session, chat.id)
+
+    # ── Проверка: упоминание бота или имени? ──
+    if is_bot_mentioned(message, bot_username) or mention_detector.should_respond(message):
+        sender_user = await get_or_create_user(session, sender_tg_id, message.from_user.username)
+        sp_result = await session.execute(
+            select(Provider).where(Provider.user_id == sender_user.id, Provider.is_active == True)
+        )
+        if sp_result.scalar_one_or_none():
+            return True, None  # API отправителя
+
+        # У отправителя нет API — ищем любого с public=ON
+        return True, await _find_public_user(session, chat.id)
+
+    return False, None
+
+
+async def _find_public_user(session: AsyncSession, group_id: int) -> int | None:
+    """Находит первого пользователя с public_mode=ON в группе у которого есть активный провайдер."""
+    gs_result = await session.execute(
+        select(GroupSetting).where(
+            GroupSetting.group_id == group_id,
+            GroupSetting.public_mode == True,
+        )
+    )
+    for gs in gs_result.scalars().all():
+        owner_user = await session.get(User, gs.owner_id)
+        if not owner_user:
+            continue
+        prov_result = await session.execute(
+            select(Provider).where(Provider.user_id == owner_user.id, Provider.is_active == True)
+        )
+        if prov_result.scalar_one_or_none():
+            return owner_user.telegram_id
+    return None
+
+
+# ──────────────────────────────────────
+# /cancel — остановка генерации
+# ──────────────────────────────────────
+
+@router.message(Command("cancel"))
+async def cancel_generation(message: Message):
+    _cancel_flags[message.from_user.id] = True
+    await message.reply("⏹ Останавливаю генерацию...")
+
+
+# ──────────────────────────────────────
+# Кнопка «💬 Чат» — просто напоминание
+# ──────────────────────────────────────
+
+@router.message(F.text == "💬 Чат")
+async def chat_hint(message: Message, session: AsyncSession):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    
+    provider = await get_active_provider(session, user.id)
+    
+    if not provider:
+        from database.models import Provider
+        result = await session.execute(
+            select(Provider).where(Provider.user_id == user.id)
+        )
+        all_providers = result.scalars().all()
+        
+        await message.answer(
+            "У тебя нет активного провайдера.\n"
+            "Зайди в ⚙️ Провайдеры и добавь один.",
+            reply_markup=main_menu()
+        )
+        return
+    
+    await message.answer(
+        f"💬 Просто пиши сообщения — я отправлю их в <b>{provider.name}</b> ({provider.model}).",
+        parse_mode="HTML",
+        reply_markup=main_menu()
+    )
+
+
+# ──────────────────────────────────────
+# Основной чат — любое текстовое сообщение
+# ──────────────────────────────────────
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def handle_chat_message(message: Message, session: AsyncSession, state: FSMContext, bot_username: str | None = None):
+    # Если активна FSM — не перехватываем
+    current_state = await state.get_state()
+    if current_state is not None:
+        return
+
+    # Игнорируем кнопки меню
+    MENU_TEXTS = {"💬 Чат", "⚙️ Провайдеры", "🔙 Назад", "❌ Отмена"}
+    if message.text in MENU_TEXTS:
+        return
+
+    # Определяем тип чата
+    chat_type = message.chat.type
+
+    if chat_type in ("group", "supergroup"):
+        # В группе проверяем условия ответа
+        should_respond, provider_tg_id = await should_respond_in_group(message, session, bot_username)
+        if not should_respond:
+            return
+
+        if provider_tg_id is not None and provider_tg_id != message.from_user.id:
+            # Используем чужой API (public mode)
+            api_owner = await get_or_create_user(session, provider_tg_id, None)
+        else:
+            # Используем API отправителя
+            api_owner = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+
+        user = api_owner
+        provider = await get_active_provider(session, user.id)
+    else:
+        user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+        provider = await get_active_provider(session, user.id)
+        api_owner = user
+
+    if not provider:
+        if chat_type in ("group", "supergroup"):
+            await message.reply(
+                "Ни у кого в группе нет доступного провайдера.\n"
+                "Попроси кого-нибудь включить /public или добавь свой API боту в личку."
+            )
+        else:
+            await message.answer(
+                "У тебя нет активного провайдера.\n"
+                "Зайди в ⚙️ Провайдеры и добавь один."
+            )
+        return
+
+    # Circuit breaker — проверяем, не заблокирован ли провайдер
+    from services.circuit_breaker import get_circuit_breaker
+    cb = get_circuit_breaker()
+    blocked_msg = cb.blocked_message(provider.id)
+    if blocked_msg:
+        await message.answer(blocked_msg)
+        return
+
+    # Показываем «печатает...»
+    await message.bot.send_chat_action(message.chat.id, "typing")
+
+    # В группах — история по API-владельцу
+    if chat_type in ("group", "supergroup"):
+        history = await get_history(session, api_owner.id, provider.id, provider.context_length,
+                                     chat_type="group", chat_id=message.chat.id)
+    else:
+        history = await get_history(session, user.id, provider.id, provider.context_length)
+
+    # Стриминг + отправка (без дублирования)
+    from services.ai_client import send_message_stream
+    stream_gen = send_message_stream(provider, history, message.text)
+    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user))
+
+    # Circuit breaker — записываем результат
+    if reply.startswith("⚠️"):
+        cb.record_failure(provider.id)
+    else:
+        cb.record_success(provider.id)
+
+    # Сохраняем сообщения (только если не ошибка)
+    if not reply.startswith("⚠️"):
+        await save_messages(session, api_owner.id, provider.id, message.text, reply,
+                            chat_type=chat_type if chat_type in ("group", "supergroup") else "dm",
+                            chat_id=message.chat.id if chat_type in ("group", "supergroup") else None)
+
+    # В группах сохраняем BotResponse для reply-маршрутизации
+    if chat_type in ("group", "supergroup") and last_msg:
+        br = BotResponse(
+            chat_id=message.chat.id,
+            message_id=last_msg.message_id,
+            user_id=api_owner.id,
+        )
+        session.add(br)
+        await session.commit()

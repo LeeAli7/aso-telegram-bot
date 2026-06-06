@@ -1,0 +1,52 @@
+from dotenv import load_dotenv
+import os
+
+current_dir = os.path.dirname(os.path.abspath(__file__))
+env_path = os.path.join(current_dir, '.env')
+load_dotenv(env_path)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+try:
+    OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+except (ValueError, TypeError):
+    OWNER_ID = 0
+
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN не задан в .env файле")
+
+DATABASE_PATH = os.path.join(current_dir, "bot.db")
+DATABASE_URL = f"sqlite+aiosqlite:///{DATABASE_PATH}"
+
+_ENCRYPTION_KEY: str | None = None
+
+
+def get_encryption_key() -> str:
+    global _ENCRYPTION_KEY
+    if _ENCRYPTION_KEY is not None:
+        return _ENCRYPTION_KEY
+
+    key = os.getenv("ENCRYPTION_SECRET_KEY")
+    if key:
+        _ENCRYPTION_KEY = key
+        return key
+
+    key_file = os.path.join(current_dir, ".crypto_key")
+    if os.path.exists(key_file):
+        with open(key_file) as f:
+            _ENCRYPTION_KEY = f.read().strip()
+        return _ENCRYPTION_KEY
+
+    from cryptography.fernet import Fernet
+    key = Fernet.generate_key().decode()
+    with open(key_file, "w") as f:
+        f.write(key)
+    _ENCRYPTION_KEY = key
+    return key
+
+GROUP_TARGET_NAMES = os.getenv("GROUP_TARGET_NAMES", "jack,ken").split(",")
+
+WORKSPACES_DIR = os.path.join(current_dir, "workspaces")
+
+
+def ensure_workspaces_dir() -> None:
+    os.makedirs(WORKSPACES_DIR, exist_ok=True)

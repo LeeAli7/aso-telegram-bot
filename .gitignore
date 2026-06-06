@@ -1,0 +1,12 @@
+.env
+bot.db
+.crypto_key
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+logs/
+workspaces/
+.claude/
+test_nest.ps1
+README_NEW.md
