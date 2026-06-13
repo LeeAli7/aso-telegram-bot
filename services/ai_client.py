@@ -5,6 +5,7 @@ import httpx
 from database.models import Provider, Message
 from dataclasses import dataclass
 from typing import Optional, AsyncIterator
+from services.ai_logger import log_ai_request
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ class AIProvider:
 
             if response.status_code == 200:
                 data = response.json()
-                return data["choices"][0]["message"]["content"]
+                return data["choices"][0]["message"].get("content") or ""
 
             try:
                 error_data = response.json()
@@ -171,8 +172,8 @@ class AIProvider:
                             try:
                                 chunk_data = json.loads(data_str)
                                 delta = chunk_data["choices"][0].get("delta", {})
-                                content = delta.get("content", "")
-                                reasoning = delta.get("reasoning_content", "")
+                                content = delta.get("content") or ""
+                                reasoning = delta.get("reasoning_content") or ""
                                 if content or reasoning:
                                     yield (content, reasoning)
                             except (json.JSONDecodeError, KeyError, IndexError):
@@ -203,39 +204,74 @@ class AIProvider:
 async def send_message(
     provider: Provider,
     history: list[Message],
-    user_text: str
+    user_text: str,
+    user_id: int = 0,
 ) -> str:
     """Отправляет запрос к провайдеру (без стриминга)."""
-    api_key = provider.get_api_key() if hasattr(provider, 'get_api_key') else provider.api_key
-
+    import time
+    start = time.monotonic()
     ai_provider = AIProvider(
         base_url=provider.base_url,
-        api_key=api_key,
+        api_key=provider.get_api_key(),
         model=provider.model,
-        system_prompt=provider.system_prompt or "You are a helpful AI assistant.",
+        system_prompt=provider.system_prompt or "Your name is Aso. You are a helpful AI assistant created by Ali.",
         temperature=provider.temperature,
         context_length=provider.context_length,
     )
 
-    return await ai_provider.generate_response(user_text, history)
+    result = await ai_provider.generate_response(user_text, history)
+    if user_id and provider.id:
+        latency = time.monotonic() - start
+        asyncio.ensure_future(log_ai_request(
+            user_id=user_id,
+            provider_id=provider.id,
+            model=provider.model,
+            latency=latency,
+            status="error" if result.startswith("⚠️") else "success",
+            error_message=result if result.startswith("⚠️") else "",
+        ))
+    return result
 
 
 async def send_message_stream(
     provider: Provider,
     history: list,
     user_text: str,
+    user_id: int = 0,
 ) -> AsyncIterator[tuple[str, str]]:
     """Отправляет запрос к провайдеру со стримингом."""
-    api_key = provider.get_api_key() if hasattr(provider, 'get_api_key') else provider.api_key
 
+    import time
+    start = time.monotonic()
     ai_provider = AIProvider(
         base_url=provider.base_url,
-        api_key=api_key,
+        api_key=provider.get_api_key(),
         model=provider.model,
-        system_prompt=provider.system_prompt or "You are a helpful AI assistant.",
+        system_prompt=provider.system_prompt or "Your name is Aso. You are a helpful AI assistant created by Ali.",
         temperature=provider.temperature,
         context_length=provider.context_length,
     )
 
+    collected = []
+    status = "success"
+    error_message = ""
     async for chunk in ai_provider.generate_response_stream(user_text, history):
+        content = chunk[0] if chunk else ""
+        if content.startswith("⚠️"):
+            status = "error"
+            error_message = content
+        collected.append(content)
         yield chunk
+
+    if user_id and provider.id:
+        latency = time.monotonic() - start
+        total_len = sum(len(c) for c in collected)
+        asyncio.ensure_future(log_ai_request(
+            user_id=user_id,
+            provider_id=provider.id,
+            model=provider.model,
+            tokens_output=max(1, total_len // 4),
+            latency=latency,
+            status=status,
+            error_message=error_message,
+        ))

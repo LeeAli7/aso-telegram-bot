@@ -14,9 +14,16 @@ except (ValueError, TypeError):
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан в .env файле")
 
+# ── Database ──
 DATABASE_PATH = os.path.join(current_dir, "bot.db")
-DATABASE_URL = f"sqlite+aiosqlite:///{DATABASE_PATH}"
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{DATABASE_PATH}")
+DATABASE_DRIVER = "postgresql" if "postgresql" in DATABASE_URL else "sqlite"
 
+# ── Redis (optional) ──
+REDIS_URL = os.getenv("REDIS_URL", "")
+REDIS_ENABLED = bool(REDIS_URL)
+
+# ── Encryption ──
 _ENCRYPTION_KEY: str | None = None
 
 
@@ -43,9 +50,12 @@ def get_encryption_key() -> str:
     _ENCRYPTION_KEY = key
     return key
 
-GROUP_TARGET_NAMES = os.getenv("GROUP_TARGET_NAMES", "jack,ken").split(",")
 
-WORKSPACES_DIR = os.path.join(current_dir, "workspaces")
+BOT_NAME = os.getenv("BOT_NAME", "Aso")
+
+GROUP_TARGET_NAMES = [n.strip() for n in os.getenv("GROUP_TARGET_NAMES", "aso,асо").split(",") if n.strip()]
+
+WORKSPACES_DIR = os.getenv("WORKSPACES_DIR", os.path.join(current_dir, "workspaces"))
 
 
 def ensure_workspaces_dir() -> None:

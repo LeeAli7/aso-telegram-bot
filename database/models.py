@@ -23,6 +23,7 @@ class User(Base):
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     show_reasoning: Mapped[bool] = mapped_column(Boolean, default=True)
+    language: Mapped[str] = mapped_column(String(5), default="ru")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     providers: Mapped[list["Provider"]] = relationship(
@@ -39,6 +40,7 @@ class User(Base):
         back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
     bot_responses: Mapped[list["BotResponse"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    chat_sessions: Mapped[list["ChatSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 
 class Provider(Base):
@@ -58,6 +60,9 @@ class Provider(Base):
 
     user: Mapped["User"] = relationship(back_populates="providers")
     messages: Mapped[list["Message"]] = relationship(
+        back_populates="provider", cascade="all, delete-orphan"
+    )
+    chat_sessions: Mapped[list["ChatSession"]] = relationship(
         back_populates="provider", cascade="all, delete-orphan"
     )
 
@@ -80,6 +85,22 @@ class Provider(Base):
         self.api_key = None
 
 
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+
+    id = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    provider_id = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
+    name = mapped_column(String(256), nullable=False, default="Новый чат")
+    is_active = mapped_column(Boolean, default=True)
+    created_at = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user = relationship("User", back_populates="chat_sessions")
+    provider = relationship("Provider", back_populates="chat_sessions")
+    messages = relationship("Message", back_populates="chat_session")
+
+
 class Message(Base):
     __tablename__ = "messages"
 
@@ -88,12 +109,14 @@ class Message(Base):
     provider_id: Mapped[int] = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
     chat_type: Mapped[str] = mapped_column(String(16), nullable=False, default="dm")
     chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    session_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("chat_sessions.id"), nullable=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     user: Mapped["User"] = relationship(back_populates="messages")
     provider: Mapped["Provider"] = relationship(back_populates="messages")
+    chat_session: Mapped["ChatSession | None"] = relationship(back_populates="messages")
 
 
 class GroupSetting(Base):
@@ -106,6 +129,22 @@ class GroupSetting(Base):
     owner_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     owner: Mapped["User"] = relationship(back_populates="group_settings")
+
+
+class AIRequest(Base):
+    __tablename__ = "ai_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    provider_id: Mapped[int] = mapped_column(Integer, ForeignKey("providers.id"), nullable=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    tokens_input: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_output: Mapped[int] = mapped_column(Integer, default=0)
+    cost: Mapped[float] = mapped_column(Float, default=0.0)
+    latency: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="success")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class BotResponse(Base):

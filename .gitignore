@@ -1,12 +1,34 @@
+# Environment
 .env
-bot.db
 .crypto_key
+.venv/
+
+# Database
+bot.db
+
+# Cache
 __pycache__/
 *.pyc
+.pytest_cache/
+
+# IDE
 .idea/
 .vscode/
+
+# Bot runtime
+bot.log
 logs/
+
+# Project data
 workspaces/
-.claude/
+
+# Temporary files
+nul
+user_pasted_clipboard*.txt
+_patch_*.py
 test_nest.ps1
 README_NEW.md
+CLAUDE.md
+
+# System
+.claude/

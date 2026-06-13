@@ -22,8 +22,8 @@ router = Router()
 @router.message(CommandStart(), F.chat.type.in_(('group', 'supergroup')))
 async def handle_group_start(message: Message):
     await message.answer(
-        "🤖 Привет! Я AI-бот этой группы.\n\n"
-        "Чтобы я отвечал, упомяни меня по имени: Кен, Кенчик, Джек, Жека и т.д.\n"
+        "Привет! Я AI-бот этой группы.\n\n"
+        "Чтобы я отвечал, упомяни меня по имени: Асо, Асик и т.д.\n"
         "Или ответь на моё сообщение — я тоже среагирую.\n\n"
         "Команды:\n"
         "/public — включить/выключить СВОЙ публичный режим\n"

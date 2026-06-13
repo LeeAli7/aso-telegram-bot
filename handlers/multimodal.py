@@ -72,7 +72,7 @@ async def handle_photo(message: Message, session: AsyncSession, state: FSMContex
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -126,7 +126,7 @@ async def handle_voice(message: Message, session: AsyncSession, state: FSMContex
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -177,7 +177,7 @@ async def handle_animation(message: Message, session: AsyncSession, state: FSMCo
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -232,7 +232,7 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -296,7 +296,7 @@ async def handle_video_note(message: Message, session: AsyncSession, state: FSMC
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -349,7 +349,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
     provider = await get_active_provider(session, user.id)
 
     if not provider:
-        await message.answer("У тебя нет активного провайдера. Добавь его в ⚙️ Провайдеры.")
+        await message.answer("У тебя нет активного провайдера. Добавь его в Провайдеры.")
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -400,7 +400,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
     elif file_type == 'zip':
         await message.answer(
             f"📦 Получен архив <code>{file_name}</code>.\n\n"
-            "Чтобы импортировать его как проект — перейди в 🖥️ Вайбкодинг и отправь архив там.",
+            "Чтобы импортировать его как проект — перейди в Вайбкодинг и отправь архив там.",
             parse_mode="HTML"
         )
 
@@ -496,7 +496,7 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
 
     vibe = await get_vibe_session(session, user.id)
     if not vibe:
-        await message.answer("Нет активного проекта.", reply_markup=vibe_menu())
+        await message.answer("Нет активного проекта.", reply_markup=vibe_menu(lang))
         return
 
     project = await get_project_by_id(session, vibe.project_id, user.id)
@@ -552,10 +552,10 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
 
     if created_files:
         tree = get_project_tree(project.path)
-        parsed_text += f"\n\n📂 Структура:\n<pre>{tree}</pre>"
+        parsed_text += f"\n\nСтруктура:\n<pre>{tree}</pre>"
 
     html_reply = markdown_to_html(parsed_text)
-    await async_send_chunks(message, html_reply, delay=0.4, parse_mode="HTML", reply_markup=vibe_coding_menu())
+    await async_send_chunks(message, html_reply, delay=0.4, parse_mode="HTML", reply_markup=vibe_coding_menu(lang))
 
 
 # ──────────────────────────────────────

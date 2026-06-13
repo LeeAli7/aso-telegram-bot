@@ -2,6 +2,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
+from services.translations import tr
 
 _file_id_map: dict[int, str] = {}
 _file_id_counter = 0
@@ -47,34 +48,16 @@ def _icon_for(filename: str) -> str:
     return "📄"
 
 
-def main_menu() -> ReplyKeyboardMarkup:
-    buttons = [
-        [
-            KeyboardButton(text="💬 Чат"),
-            KeyboardButton(text="⚙️ Провайдеры"),
-        ],
-        [
-            KeyboardButton(text="🖥️ Вайбкодинг"),
-            KeyboardButton(text="📖 Помощь"),
-        ],
-    ]
-    return ReplyKeyboardMarkup(
-        keyboard=buttons,
-        resize_keyboard=True,
-        persistent=True,
-    )
-
-
-def providers_menu() -> ReplyKeyboardMarkup:
+def main_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="➕ Добавить провайдера"),
-                KeyboardButton(text="📋 Мои провайдеры"),
+                KeyboardButton(text=tr(lang, "main_chat")),
+                KeyboardButton(text=tr(lang, "main_settings")),
             ],
             [
-                KeyboardButton(text="🔄 Переключить провайдера"),
-                KeyboardButton(text="🔙 Назад"),
+                KeyboardButton(text=tr(lang, "main_vibe")),
+                KeyboardButton(text=tr(lang, "main_help")),
             ],
         ],
         resize_keyboard=True,
@@ -82,23 +65,54 @@ def providers_menu() -> ReplyKeyboardMarkup:
     )
 
 
-def back_menu() -> ReplyKeyboardMarkup:
+def settings_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="🔙 Назад")]],
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "settings_providers")),
+                KeyboardButton(text=tr(lang, "settings_language")),
+            ],
+            [KeyboardButton(text=tr(lang, "back"))],
+        ],
         resize_keyboard=True,
         persistent=True,
     )
 
 
-def cancel_menu() -> ReplyKeyboardMarkup:
+def providers_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="❌ Отмена")]],
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "providers_add")),
+                KeyboardButton(text=tr(lang, "providers_my")),
+            ],
+            [
+                KeyboardButton(text=tr(lang, "providers_switch")),
+                KeyboardButton(text=tr(lang, "back")),
+            ],
+        ],
         resize_keyboard=True,
         persistent=True,
     )
 
 
-def providers_list_inline(providers: list, action: str) -> InlineKeyboardMarkup:
+def back_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=tr(lang, "back"))]],
+        resize_keyboard=True,
+        persistent=True,
+    )
+
+
+def cancel_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=tr(lang, "cancel"))]],
+        resize_keyboard=True,
+        persistent=True,
+    )
+
+
+def providers_list_inline(providers: list, action: str, lang: str = "ru") -> InlineKeyboardMarkup:
     buttons = []
     for p in providers:
         active_mark = "✅ " if p.is_active else ""
@@ -109,139 +123,139 @@ def providers_list_inline(providers: list, action: str) -> InlineKeyboardMarkup:
             )
         ])
     buttons.append([
-        InlineKeyboardButton(text="🔙 Назад", callback_data="providers_back"),
+        InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data="providers_back"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def provider_actions_inline(provider_id: int) -> InlineKeyboardMarkup:
+def provider_actions_inline(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔄 Сделать активным", callback_data=f"switch:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_activate"), callback_data=f"switch:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_btn"), callback_data=f"edit:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="❌ Удалить", callback_data=f"delete:{provider_id}"),
-                InlineKeyboardButton(text="🗑 Очистить историю", callback_data=f"clear_history:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_delete_btn"), callback_data=f"delete:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_clear_btn"), callback_data=f"clear_history:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="🔙 К списку", callback_data="providers_back"),
+                InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data="providers_back"),
             ],
         ]
     )
 
 
-def edit_provider_menu(provider_id: int) -> InlineKeyboardMarkup:
+def edit_provider_menu(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📝 Название", callback_data=f"edit_name:{provider_id}"),
-                InlineKeyboardButton(text="🧠 Модель", callback_data=f"edit_model:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_name"), callback_data=f"edit_name:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_model"), callback_data=f"edit_model:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="🔗 Base URL", callback_data=f"edit_url:{provider_id}"),
-                InlineKeyboardButton(text="🔑 API Key", callback_data=f"edit_key:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_base_url"), callback_data=f"edit_url:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_api_key"), callback_data=f"edit_key:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="💬 Системный промпт", callback_data=f"edit_prompt:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_sys_prompt"), callback_data=f"edit_prompt:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="🌡 Температура", callback_data=f"edit_temp:{provider_id}"),
-                InlineKeyboardButton(text="💾 Контекст", callback_data=f"edit_ctx:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_temperature"), callback_data=f"edit_temp:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_edit_context"), callback_data=f"edit_ctx:{provider_id}"),
             ],
             [
-                InlineKeyboardButton(text="🔙 Назад", callback_data=f"manage:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data=f"manage:{provider_id}"),
             ],
         ]
     )
 
 
-def confirm_delete_inline(provider_id: int) -> InlineKeyboardMarkup:
+def confirm_delete_inline(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"confirm_delete:{provider_id}"),
-                InlineKeyboardButton(text="❌ Отмена", callback_data=f"manage:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_delete_yes"), callback_data=f"confirm_delete:{provider_id}"),
+                InlineKeyboardButton(text=tr(lang, "providers_delete_cancel"), callback_data=f"manage:{provider_id}"),
             ],
         ]
     )
 
 
-def edit_back_menu(provider_id: int) -> InlineKeyboardMarkup:
+def edit_back_menu(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔙 Назад", callback_data=f"manage:{provider_id}")],
+            [InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data=f"manage:{provider_id}")],
         ]
     )
 
 
-def vibe_menu() -> ReplyKeyboardMarkup:
+def vibe_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="➕ Новый проект"),
-                KeyboardButton(text="📂 Мои проекты"),
+                KeyboardButton(text=tr(lang, "vibe_new_project")),
+                KeyboardButton(text=tr(lang, "vibe_my_projects")),
             ],
-            [KeyboardButton(text="🔙 Назад")],
+            [KeyboardButton(text=tr(lang, "back"))],
         ],
         resize_keyboard=True,
         persistent=True,
     )
 
 
-def vibe_coding_menu() -> ReplyKeyboardMarkup:
+def vibe_coding_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="📂 Файлы"),
-                KeyboardButton(text="📁 Дерево файлов"),
+                KeyboardButton(text=tr(lang, "vibe_files")),
+                KeyboardButton(text=tr(lang, "vibe_tree")),
             ],
             [
-                KeyboardButton(text="▶️ Запустить"),
-                KeyboardButton(text="💻 Терминал"),
+                KeyboardButton(text=tr(lang, "vibe_run")),
+                KeyboardButton(text=tr(lang, "vibe_terminal")),
             ],
-            [KeyboardButton(text="📤 Скачать проект")],
-            [KeyboardButton(text="🗑️ Удалить проект")],
-            [KeyboardButton(text="🚪 Выйти из режима")],
+            [KeyboardButton(text=tr(lang, "vibe_download"))],
+            [KeyboardButton(text=tr(lang, "vibe_delete_project"))],
+            [KeyboardButton(text=tr(lang, "vibe_exit"))],
         ],
         resize_keyboard=True,
         persistent=True,
     )
 
 
-def projects_list_inline(projects: list) -> InlineKeyboardMarkup:
+def projects_list_inline(projects: list, lang: str = "ru") -> InlineKeyboardMarkup:
     buttons = []
     for p in projects:
         buttons.append([
-            InlineKeyboardButton(text=f"📁 {p.name}", callback_data=f"vibe_open:{p.id}"),
+            InlineKeyboardButton(text=p.name, callback_data=f"vibe_open:{p.id}"),
         ])
     if not buttons:
         buttons.append([
             InlineKeyboardButton(text="(нет проектов)", callback_data="vibe_noop"),
         ])
     buttons.append([
-        InlineKeyboardButton(text="🔙 Назад", callback_data="vibe_menu_back"),
+        InlineKeyboardButton(text=tr(lang, "back"), callback_data="vibe_menu_back"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def project_actions_inline(project_id: int) -> InlineKeyboardMarkup:
+def project_actions_inline(project_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🖥️ Открыть (вайб)", callback_data=f"vibe_start:{project_id}"),
+                InlineKeyboardButton(text="Открыть (вайб)", callback_data=f"vibe_start:{project_id}"),
             ],
             [
-                InlineKeyboardButton(text="📤 Скачать zip", callback_data=f"vibe_zip:{project_id}"),
+                InlineKeyboardButton(text="Скачать zip", callback_data=f"vibe_zip:{project_id}"),
             ],
             [
                 InlineKeyboardButton(text="❌ Удалить проект", callback_data=f"vibe_delete:{project_id}"),
             ],
             [
-                InlineKeyboardButton(text="🔙 К списку", callback_data="vibe_list"),
+                InlineKeyboardButton(text=tr(lang, "back"), callback_data="vibe_list"),
             ],
         ]
     )
@@ -258,7 +272,7 @@ def confirm_delete_project_inline(project_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def vibe_files_inline(files: list[str]) -> InlineKeyboardMarkup:
+def vibe_files_inline(files: list[str], lang: str = "ru") -> InlineKeyboardMarkup:
     _cleanup_old_ids()
     buttons = []
     for fname in sorted(files):
@@ -275,7 +289,7 @@ def vibe_files_inline(files: list[str]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="(нет файлов)", callback_data="vibe_noop"),
         ])
     buttons.append([
-        InlineKeyboardButton(text="🔙 Назад", callback_data="vibe_back_to_project"),
+        InlineKeyboardButton(text=tr(lang, "back"), callback_data="vibe_back_to_project"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -285,11 +299,11 @@ def file_actions_inline(fname: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="👁 Смотреть код", callback_data=f"vfb:{fid}:view"),
-                InlineKeyboardButton(text="📥 Скачать", callback_data=f"vfb:{fid}:download"),
+                InlineKeyboardButton(text="Смотреть код", callback_data=f"vfb:{fid}:view"),
+                InlineKeyboardButton(text="Скачать", callback_data=f"vfb:{fid}:download"),
             ],
             [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"vfb:{fid}:delete_prompt")],
-            [InlineKeyboardButton(text="🔙 К списку файлов", callback_data="vibe_files_list")],
+            [InlineKeyboardButton(text="К списку файлов", callback_data="vibe_files_list")],
         ]
     )
 
@@ -311,10 +325,10 @@ def vibe_run_inline(py_files: list[str]) -> InlineKeyboardMarkup:
     for fname in sorted(py_files):
         fid = _register_file_id(fname)
         buttons.append([
-            InlineKeyboardButton(text=f"🐍 {fname}", callback_data=f"vfb:{fid}:run"),
+            InlineKeyboardButton(text=fname, callback_data=f"vfb:{fid}:run"),
         ])
     buttons.append([
-        InlineKeyboardButton(text="💻 Своя команда", callback_data="vibe_terminal_start"),
+        InlineKeyboardButton(text="Своя команда", callback_data="vibe_terminal_start"),
     ])
     buttons.append([
         InlineKeyboardButton(text="❌ Отмена", callback_data="vibe_noop"),
@@ -325,38 +339,118 @@ def vibe_run_inline(py_files: list[str]) -> InlineKeyboardMarkup:
 def vibe_stop_run_inline() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="⏹ Остановить", callback_data="vibe_stop_process")],
+            [InlineKeyboardButton(text="Остановить", callback_data="vibe_stop_process")],
         ]
     )
 
 
-def terminal_menu() -> ReplyKeyboardMarkup:
+def terminal_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="📁 Дерево файлов"),
-                KeyboardButton(text="⌛ Активные"),
+                KeyboardButton(text=tr(lang, "vibe_tree")),
+                KeyboardButton(text=tr(lang, "vibe_active")),
             ],
-            [KeyboardButton(text="🚪 Выйти из терминала")],
+            [KeyboardButton(text=tr(lang, "terminal_exit"))],
         ],
         resize_keyboard=True,
         persistent=True,
     )
 
 
-def interactive_menu() -> ReplyKeyboardMarkup:
+def interactive_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="↩ Enter"),
-                KeyboardButton(text="⏮ Ctrl+C"),
+                KeyboardButton(text=tr(lang, "interactive_enter")),
+                KeyboardButton(text=tr(lang, "interactive_ctrlc")),
             ],
             [
-                KeyboardButton(text="⌛ Активные"),
-                KeyboardButton(text="⏹ Остановить"),
+                KeyboardButton(text=tr(lang, "vibe_active")),
+                KeyboardButton(text=tr(lang, "interactive_stop")),
             ],
-            [KeyboardButton(text="🚪 Выйти")],
+            [KeyboardButton(text=tr(lang, "interactive_exit"))],
         ],
         resize_keyboard=True,
         persistent=True,
+    )
+
+
+def compare_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "compare_exit")),
+                KeyboardButton(text=tr(lang, "compare_switch")),
+            ],
+        ],
+        resize_keyboard=True,
+        persistent=True,
+    )
+
+
+def chat_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "chat_clear")),
+                KeyboardButton(text=tr(lang, "chat_sessions")),
+                KeyboardButton(text=tr(lang, "chat_new")),
+            ],
+            [
+                KeyboardButton(text=tr(lang, "chat_compare")),
+                KeyboardButton(text=tr(lang, "chat_switch_provider")),
+                KeyboardButton(text=tr(lang, "chat_home")),
+            ],
+        ],
+        resize_keyboard=True,
+        persistent=True,
+    )
+
+
+def sessions_list_inline(sessions: list, page: int, total_pages: int) -> InlineKeyboardMarkup:
+    buttons = []
+    for s in sessions:
+        active_mark = "🟠 " if s.is_active else ""
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{active_mark}{s.name}",
+                callback_data=f"session_select:{s.id}"
+            ),
+            InlineKeyboardButton(
+                text="✏️",
+                callback_data=f"session_rename:{s.id}"
+            ),
+            InlineKeyboardButton(
+                text="🗑",
+                callback_data=f"session_delete:{s.id}"
+            ),
+        ])
+    # пагинация
+    nav_row = []
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(text="◀️", callback_data=f"session_page:{page - 1}")
+        )
+    nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="session_noop"))
+    if page < total_pages - 1:
+        nav_row.append(
+            InlineKeyboardButton(text="▶️", callback_data=f"session_page:{page + 1}")
+        )
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.append([
+        InlineKeyboardButton(text="➕ Session", callback_data="session_create"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def language_inline(current: str) -> InlineKeyboardMarkup:
+    ru_check = " ✅" if current == "ru" else ""
+    en_check = " ✅" if current == "en" else ""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🇷🇺 Русский{ru_check}", callback_data="lang_set:ru")],
+            [InlineKeyboardButton(text=f"🇬🇧 English{en_check}", callback_data="lang_set:en")],
+        ]
     )

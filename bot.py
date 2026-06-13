@@ -4,8 +4,8 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from config import BOT_TOKEN, get_encryption_key, ensure_workspaces_dir
-from database.engine import init_db
+from config import BOT_TOKEN, get_encryption_key, ensure_workspaces_dir, REDIS_ENABLED
+from database.engine import init_db, dispose_db
 from middlewares.db import DbSessionMiddleware
 from handlers.common import router as common_router
 from handlers.providers import router as providers_router
@@ -13,6 +13,9 @@ from handlers.vibe import router as vibe_router
 from handlers.multimodal import router as multimodal_router
 from handlers.chat import router as chat_router
 from handlers.group_chat import router as group_chat_router
+from handlers.sessions import router as sessions_router
+from handlers.monitoring import router as monitoring_router
+from handlers.orchestrator import router as orchestrator_router
 from services.crypto import init_crypto
 
 logging.basicConfig(
@@ -28,9 +31,20 @@ async def main():
 
     from services.vibe import cleanup_orphans
     cleanup_orphans()
+    logger.info("Orphan processes cleaned")
 
     await init_db()
     logger.info("База данных инициализирована")
+
+    # Redis (опционально)
+    if REDIS_ENABLED:
+        from services.redis_storage import get_redis
+        try:
+            r = await get_redis()
+            await r.ping()
+            logger.info("Redis подключён")
+        except Exception as e:
+            logger.warning("Redis недоступен: %s. Используется MemoryStorage.", e)
 
     bot = Bot(token=BOT_TOKEN)
     bot_info = await bot.get_me()
@@ -46,15 +60,26 @@ async def main():
     dp.include_router(providers_router)
     dp.include_router(vibe_router)
     dp.include_router(multimodal_router)
+    dp.include_router(orchestrator_router)
     dp.include_router(chat_router)
+    dp.include_router(sessions_router)
     dp.include_router(group_chat_router)
+    dp.include_router(monitoring_router)
 
     logger.info("Запуск бота...")
 
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
-        logger.info("Бот остановлен")
+        logger.info("Бот остановлен, выполняю cleanup...")
+        from services.vibe import list_active_pty, kill_pty
+        for sess in list_active_pty():
+            kill_pty(sess.user_id)
+        if REDIS_ENABLED:
+            from services.redis_storage import close_redis
+            await close_redis()
+        await dispose_db()
+        logger.info("Cleanup завершён")
 
 
 if __name__ == "__main__":

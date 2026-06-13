@@ -30,7 +30,7 @@ class _MinimalFernet:
     @staticmethod
     def from_password(password: str, salt: bytes = None) -> bytes:
         if salt is None:
-            salt = hashlib.sha256(("minimal:" + password).encode()).digest()[:16]
+            salt = hashlib.sha256(("z-isxod:" + password).encode()).digest()[:16]
         dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _ITERATIONS)
         return base64.urlsafe_b64encode(dk)
 
@@ -74,7 +74,7 @@ try:
         @staticmethod
         def from_password(password: str, salt: bytes = None) -> bytes:
             if salt is None:
-                salt = hashlib.sha256(("real:" + password).encode()).digest()[:16]
+                salt = hashlib.sha256(("z-isxod:" + password).encode()).digest()[:16]
             kdf = _PBKDF2(algorithm=_hashes.SHA256(), length=32, salt=salt, iterations=_ITERATIONS)
             return base64.urlsafe_b64encode(kdf.derive(password.encode()))
 

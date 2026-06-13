@@ -9,16 +9,25 @@ import time
 import re
 
 from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse
-from keyboards.menus import main_menu
+from keyboards.menus import main_menu, sessions_list_inline
 from services.ai_client import send_message
 from handlers.common import get_or_create_user, is_reasoning_enabled
+from services.session_service import (
+    get_or_create_active_session,
+    get_session_messages,
+    auto_name_session,
+    create_new_session,
+)
+from aiogram.filters import StateFilter
+from states.chat import ChatMode
 from utils.name_detector import GroupMentionDetector
 
 router = Router()
 mention_detector = GroupMentionDetector()
 
-# Флаги отмены генерации: user_id → True
-_cancel_flags: dict[int, bool] = {}
+# Флаги отмены генерации — Redis-backed с fallback на память
+from services.redis_backed import RedisCancelFlags
+_cancel_flags = RedisCancelFlags()
 
 # Плейсхолдеры для защиты блоков при конвертации
 _PLACEHOLDER_PATTERNS = [
@@ -88,6 +97,15 @@ _LATEX_UNICODE = [
     (r'\\cup', '∪'), (r'\\emptyset', '∅'), (r'\\varnothing', '∅'),
     # Стрелки
     (r'\\uparrow', '↑'), (r'\\downarrow', '↓'), (r'\\mapsto', '↦'),
+    (r'\\longrightarrow', '→'), (r'\\longleftarrow', '←'),
+    (r'\\longleftrightarrow', '↔'),
+    (r'\\xrightarrow', '→'), (r'\\xleftarrow', '←'),
+    (r'\\longrightarrow', '→'), (r'\\longleftarrow', '←'),
+    (r'\\longleftrightarrow', '↔'),
+    (r'\\xrightarrow', '→'), (r'\\xleftarrow', '←'),
+    (r'\\longrightarrow', '→'), (r'\\longleftarrow', '←'),
+    (r'\\longleftrightarrow', '↔'),
+    (r'\\xrightarrow', '→'), (r'\\xleftarrow', '←'),
     # Разное
     (r'\\langle', '⟨'), (r'\\rangle', '⟩'), (r'\\\|', '∥'),
 ]
@@ -163,6 +181,22 @@ def _render_math(text: str) -> str:
     for pattern, replacement in _LATEX_UNICODE:
         result = re.sub(pattern + r'(?![a-zA-Z])', replacement, result)
 
+
+    # 9a. Cтрелки с текстом: убираем хвост {text} после \xrightarrow
+    def _strip_arrow_arg(m):
+        return '→'
+    result = re.sub(r'→\s*\{([^}]*)\}', _strip_arrow_arg, result)
+    result = re.sub(r'←\s*\{([^}]*)\}', _strip_arrow_arg, result)
+    result = re.sub(r'→\s*\[([^\]]*)\]\s*\{([^}]*)\}', _strip_arrow_arg, result)
+
+    # 9b. \overset{above}{x} -> x(above)
+    def _unoverset(m):
+        return m.group(2) + '(' + m.group(1) + ')'
+    result = re.sub(r'\\overset\s*\{(.+?)\}\s*\{(.+?)\}', _unoverset, result)
+    def _ununderset(m):
+        return m.group(2) + '(' + m.group(1) + ')'
+    result = re.sub(r'\\underset\s*\{(.+?)\}\s*\{(.+?)\}', _ununderset, result)
+
     # 10. Убираем оставшиеся обратные слеши команд (одиночные команды без аргументов)
     result = re.sub(r'\\([a-zA-Z]+)', r'\1', result)
 
@@ -227,6 +261,24 @@ def markdown_to_html(text: str) -> str:
     text = re.sub(r'\n{2,}', '\n\n', text)
     text = text.strip()
 
+
+    # --- Step 6: final LaTeX cleanup on remaining text ---
+    text = re.sub(r'\\([a-zA-Z]+)', r'\1', text)
+    text = text.replace('{}', '')
+    text = re.sub(r'  +', ' ', text)
+    text = re.sub(r'\n ', '\n', text)
+    text = re.sub(r"\\,", "", text)                    # \, thin space -> empty
+    text = re.sub(r"\\;", "", text)                    # \; thick space -> empty
+    text = re.sub(r"\\ ", " ", text)                  # \<space> -> space
+
+    # Plain-text LaTeX-like words -> Unicode
+    text = re.sub(r"\brightarrow\b", "→", text)
+    text = re.sub(r"\bleftarrow\b", "←", text)
+    text = re.sub(r"\bRightarrow\b", "⇒", text)
+    text = re.sub(r"\bLeftarrow\b", "⇐", text)
+    text = re.sub(r"\bLeftrightarrow\b", "↔", text)
+    text = re.sub(r"\blongrightarrow\b", "→", text)
+    text = re.sub(r"\blongleftarrow\b", "←", text)
     return text
 
 
@@ -244,20 +296,13 @@ async def get_history(
     session: AsyncSession, user_id: int, provider_id: int, 
     limit: int, chat_type: str = "dm", chat_id: int = None
 ) -> list[DbMessage]:
-    query = select(DbMessage).where(
-        DbMessage.user_id == user_id,
-        DbMessage.provider_id == provider_id,
-        DbMessage.chat_type == chat_type
-    )
-    
-    # Для групповых чатов добавляем фильтрацию по chat_id
+    """Получить историю из АКТИВНОЙ сессии для (user, provider)."""
+    chat_session = await get_or_create_active_session(session, user_id, provider_id)
+    all_msgs = await get_session_messages(session, chat_session.id)
+    # Для групповых чатов фильтруем по chat_id
     if chat_type == "group" and chat_id:
-        query = query.where(DbMessage.chat_id == chat_id)
-    
-    query = query.order_by(DbMessage.id.desc()).limit(limit)
-    result = await session.execute(query)
-    messages = result.scalars().all()
-    return list(reversed(messages))
+        all_msgs = [m for m in all_msgs if m.chat_id == chat_id]
+    return all_msgs[-limit:] if len(all_msgs) > limit else all_msgs
 
 
 async def save_messages(
@@ -268,13 +313,23 @@ async def save_messages(
     assistant_text: str,
     chat_type: str = "dm",
     chat_id: int = None,
+    session_id: int = None,
 ):
+    # Если session_id не указан — определяем активную сессию
+    if session_id is None:
+        try:
+            chat_session = await get_or_create_active_session(session, user_id, provider_id)
+            session_id = chat_session.id
+        except Exception:
+            pass
+
     # Сохраняем сообщение пользователя
     user_message = DbMessage(
         user_id=user_id,
         provider_id=provider_id,
         chat_type=chat_type,
         chat_id=chat_id,
+        session_id=session_id,
         role="user",
         content=user_text,
     )
@@ -286,6 +341,7 @@ async def save_messages(
         provider_id=provider_id,
         chat_type=chat_type,
         chat_id=chat_id,
+        session_id=session_id,
         role="assistant",
         content=assistant_text,
     )
@@ -351,6 +407,49 @@ async def async_send_chunks(message: Message, text: str, delay: float = 0.4, **k
     return last_msg
 
 
+_THINKING_FRAMES = [
+    "🤔 <i>Думаю</i>",
+    "🤔 <i>Думаю.</i>",
+    "🤔 <i>Думаю..</i>",
+    "🤔 <i>Думаю...</i>",
+]
+
+
+async def _thinking_animation(status_msg, cancel_event):
+    """Анимация думания: точки + таймер + статус typing."""
+    from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+    start = time.monotonic()
+    frame = 0
+    typing_counter = 0
+    while not cancel_event.is_set():
+        elapsed = int(time.monotonic() - start)
+        dot_count = frame % 4
+        text = _THINKING_FRAMES[dot_count]
+        
+        if elapsed >= 5:
+            txt = f"{elapsed}с"
+            if elapsed >= 60:
+                txt = f"{elapsed // 60}м{elapsed % 60}с"
+            text = text.replace("</i>", f"</i> {txt}")
+        
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramRetryAfter):
+            pass
+        
+        # Native typing indicator every 4 seconds (Telegram resets it every ~5 sec)
+        typing_counter += 1
+        if typing_counter % 8 == 0:  # every ~5.6 sec
+            try:
+                await status_msg.bot.send_chat_action(status_msg.chat.id, "typing")
+            except:
+                pass
+        
+        await asyncio.sleep(0.7)
+        frame += 1
+
+
+
 async def stream_and_display(
     message: Message,
     stream_gen,
@@ -366,10 +465,16 @@ async def stream_and_display(
 
     status_msg = await message.answer("🤔 <i>Думаю...</i>", parse_mode="HTML")
 
+    # Start thinking animation in background
+    cancel_anim = asyncio.Event()
+    anim_task = asyncio.ensure_future(_thinking_animation(status_msg, cancel_anim))
+
     full_text = ""
     full_thoughts = ""
     last_update = time.monotonic()
-    UPDATE_INTERVAL = 1.0
+    UPDATE_INTERVAL = 0.5
+    _CURSOR_FRAMES = ["\u258c", "\u258c\u200b", "\u258b", "\u258a", "\u2589", "\u258a", "\u258b"]
+    _cursor_idx = 0
     last_text = None
 
     async def _safe_edit(msg, text, **kwargs):
@@ -388,49 +493,94 @@ async def stream_and_display(
                 return
 
     try:
+        reasoning_done = False
+        response_msg = None
+
         async for content_chunk, reasoning_chunk in stream_gen:
-            if _cancel_flags.pop(message.from_user.id, False):
-                full_text += "\n\n⏹ [Генерация остановлена]"
-                await _safe_edit(status_msg, "⏹ Генерация остановлена.", parse_mode="HTML")
+            if await _cancel_flags.check_and_clear(message.from_user.id):
+                cancel_anim.set()
+                await _safe_edit(status_msg, "\u23b9 \u041e\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e.", parse_mode="HTML")
                 return full_text, status_msg
 
-            full_text += content_chunk
-            full_thoughts += reasoning_chunk
+            # Phase 1: reasoning - stream LIVE in status_msg (cancel animation)
+            if reasoning_chunk and not content_chunk and not reasoning_done:
+                full_thoughts += reasoning_chunk
+                if not show_reasoning:
+                    continue
+                # Live streaming of thoughts
+                now = time.monotonic()
+                if now - last_update < UPDATE_INTERVAL:
+                    continue
+                cancel_anim.set()  # stop animation, show thoughts
+                t = _escape_html(full_thoughts.strip())[:3700]
+                cursor = _CURSOR_FRAMES[_cursor_idx % len(_CURSOR_FRAMES)]
+                _cursor_idx += 1
+                display = "\U0001f4ad <i>\u0420\u0430\u0437\u043c\u044b\u0448\u043b\u044f\u0435\u0442...</i>\n<blockquote>" + t + "</blockquote> " + cursor
+                await _safe_edit(status_msg, display[:4000], parse_mode="HTML")
+                last_update = now
+                continue
+
+            # Phase 2: first content - finalize reasoning, start content streaming
+            if not reasoning_done:
+                reasoning_done = True
+                cancel_anim.set()
+                # Finalize thoughts in status_msg (ONE last edit, same format)
+                if show_reasoning and full_thoughts.strip():
+                    t = _escape_html(full_thoughts.strip())[:3800]
+                    await _safe_edit(status_msg,
+                        "\U0001f4ad <i>\u0420\u0430\u0437\u043c\u044b\u0448\u043b\u0435\u043d\u0438\u044f:</i>\n<blockquote>" + t + "</blockquote>",
+                        parse_mode="HTML")
+                else:
+                    await _safe_edit(status_msg, "\u2714 \u0413\u043e\u0442\u043e\u0432\u043e.", parse_mode="HTML")
+                # New message for content
+                response_msg = await message.answer("\u258c", parse_mode="HTML")
+
+            # Phase 3: stream content in response_msg (no header = clean)
+            full_text += content_chunk or ''
 
             now = time.monotonic()
             if now - last_update < UPDATE_INTERVAL:
                 continue
 
-            display = _escape_html(full_text.strip()) or "🤔 <i>Думаю...</i>"
-            await _safe_edit(status_msg, display[:4000] + " ▌", parse_mode="HTML")
+            if response_msg:
+                display = _escape_html(full_text.strip())[:4000]
+                cursor = _CURSOR_FRAMES[_cursor_idx % len(_CURSOR_FRAMES)]
+                _cursor_idx += 1
+                await _safe_edit(response_msg, display + " " + cursor, parse_mode="HTML")
+                if _cursor_idx % 6 == 0:
+                    try:
+                        await status_msg.bot.send_chat_action(status_msg.chat.id, "typing")
+                    except:
+                        pass
             last_update = now
 
     except Exception as e:
-        await _safe_edit(status_msg, f"⚠️ Ошибка: {e}", parse_mode="HTML")
-        return f"⚠️ {e}", None
+        cancel_anim.set()
+        await _safe_edit(status_msg, f"\u26a0\ufe0f \u041e\u0448\u0438\u0431\u043a\u0430: {e}", parse_mode="HTML")
+        return f"\u26a0\ufe0f {e}", None
 
     main_text = full_text.strip()
+
     if not main_text:
-        await _safe_edit(status_msg, "⚠️ Пустой ответ от провайдера.", parse_mode="HTML")
-        return "⚠️ Пустой ответ от провайдера.", None
+        cancel_anim.set()
+        if show_reasoning and full_thoughts.strip():
+            t = _escape_html(full_thoughts.strip())[:3800]
+            display = "\U0001f4ad <i>\u0420\u0430\u0437\u043c\u044b\u0448\u043b\u0435\u043d\u0438\u044f:</i>\n<blockquote>" + t + "</blockquote>"
+            await _safe_edit(status_msg, display, parse_mode="HTML")
+            return display, status_msg
+        else:
+            await _safe_edit(status_msg, "\u26a0\ufe0f \u041f\u0443\u0441\u0442\u043e\u0439 \u043e\u0442\u0432\u0435\u0442.", parse_mode="HTML")
+            return "\u26a0\ufe0f \u041f\u0443\u0441\u0442\u043e\u0439 \u043e\u0442\u0432\u0435\u0442.", None
 
-    # Reasoning — отдельным сообщением перед ответом
-    if show_reasoning and full_thoughts.strip():
-        thoughts_text = full_thoughts.strip()
-        thoughts_html = _escape_html(thoughts_text)
-        labeled = f"💭 <i>Размышления модели:</i>\n<blockquote>{thoughts_html[:3800]}</blockquote>"
-        await asyncio.sleep(0.3)
+    if response_msg:
+        html_reply = markdown_to_html(main_text)
+        first_chunk = _truncate_html_safe(html_reply, 4000)
         try:
-            await message.answer(labeled, parse_mode="HTML")
-        except Exception:
-            await message.answer(f"💭 <i>Размышления:</i>\n{_escape_html(thoughts_text[:4000])}")
+            await response_msg.edit_text(first_chunk, parse_mode="HTML")
+        except:
+            pass
 
-    # Редактируем статус в первое сообщение ответа (вместо delete → answer)
-    html_reply = markdown_to_html(main_text)
-    first_chunk = _truncate_html_safe(html_reply, 4000)
-    await _safe_edit(status_msg, first_chunk, parse_mode="HTML")
-
-    return main_text, status_msg
+    return main_text, response_msg or status_msg
 
 
 async def stream_and_send(
@@ -524,11 +674,16 @@ async def should_respond_in_group(message: Message, session: AsyncSession, bot_u
     chat = message.chat
     sender_tg_id = message.from_user.id if message.from_user else 0
 
-    # ── Проверка: реплай на сообщение бота? ──
+    # ── Проверка: реплай на сообщение ЭТОГО бота? ──
     is_reply_to_bot = (
-        message.reply_to_message and
-        message.reply_to_message.from_user and
-        message.reply_to_message.from_user.is_bot
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.is_bot
+        and bot_username is not None
+        and (
+            message.reply_to_message.from_user.username
+            and f"@{message.reply_to_message.from_user.username}" == bot_username
+        )
     )
 
     if is_reply_to_bot:
@@ -614,7 +769,7 @@ async def _find_public_user(session: AsyncSession, group_id: int) -> int | None:
 
 @router.message(Command("cancel"))
 async def cancel_generation(message: Message):
-    _cancel_flags[message.from_user.id] = True
+    await _cancel_flags.set(message.from_user.id)
     await message.reply("⏹ Останавливаю генерацию...")
 
 
@@ -622,51 +777,149 @@ async def cancel_generation(message: Message):
 # Кнопка «💬 Чат» — просто напоминание
 # ──────────────────────────────────────
 
-@router.message(F.text == "💬 Чат")
-async def chat_hint(message: Message, session: AsyncSession):
+@router.message(F.text.in_({"Чат", "Chat"}))
+async def chat_enter(message: Message, session: AsyncSession, state: FSMContext):
+    from states.chat import ChatMode
+    from keyboards.menus import chat_menu
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     
     provider = await get_active_provider(session, user.id)
-    
     if not provider:
-        from database.models import Provider
-        result = await session.execute(
-            select(Provider).where(Provider.user_id == user.id)
-        )
-        all_providers = result.scalars().all()
-        
         await message.answer(
-            "У тебя нет активного провайдера.\n"
-            "Зайди в ⚙️ Провайдеры и добавь один.",
-            reply_markup=main_menu()
+            "⚠️ У вас нет активного провайдера. Сначала добавьте провайдер в Провайдеры.",
+            reply_markup=main_menu(user.language)
         )
         return
     
+    await state.set_state(ChatMode.active)
     await message.answer(
-        f"💬 Просто пиши сообщения — я отправлю их в <b>{provider.name}</b> ({provider.model}).",
+        "<i>Режим чата</i>\n\nЯ отвечу только здесь.\nПросто напишите сообщение.",
         parse_mode="HTML",
-        reply_markup=main_menu()
+        reply_markup=chat_menu(user.language)
     )
 
 
-# ──────────────────────────────────────
-# Основной чат — любое текстовое сообщение
-# ──────────────────────────────────────
+# --- Chat mode handlers ---
 
-@router.message(F.text & ~F.text.startswith("/"))
-async def handle_chat_message(message: Message, session: AsyncSession, state: FSMContext, bot_username: str | None = None):
-    # Если активна FSM — не перехватываем
-    current_state = await state.get_state()
-    if current_state is not None:
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Очистить историю", "Clear history"}))
+async def chat_clear_history(message: Message, session: AsyncSession):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    provider = await get_active_provider(session, user.id)
+    if provider:
+        from sqlalchemy import delete as sql_delete
+        from database.models import Message as DbMessage
+        chat_session = await get_or_create_active_session(session, user.id, provider.id)
+        await session.execute(
+            sql_delete(DbMessage).where(
+                DbMessage.session_id == chat_session.id
+            )
+        )
+        await session.commit()
+    from keyboards.menus import chat_menu
+    await message.answer("✅ История в этой сессии очищена.", reply_markup=chat_menu(user.language))
+
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Новый чат", "New chat"}))
+async def chat_new(message: Message, session: AsyncSession):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    provider = await get_active_provider(session, user.id)
+    if provider:
+        await create_new_session(session, user.id, provider.id)
+    from keyboards.menus import chat_menu
+    await message.answer("<i>Новый чат</i> — чистая история.", parse_mode="HTML", reply_markup=chat_menu(user.language))
+
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Сессии", "Sessions"}))
+async def chat_show_sessions(message: Message, session: AsyncSession):
+    """Показать список сессий из режима чата."""
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    provider = await get_active_provider(session, user.id)
+    if not provider:
+        await message.answer("Сначала добавь провайдера.")
         return
 
+    from services.session_service import get_user_sessions
+    user_sessions, total_pages = await get_user_sessions(session, user.id, provider.id, page=1)
+    if not user_sessions:
+        await message.answer("У тебя пока нет сессий.", reply_markup=chat_menu(user.language))
+        return
+
+    await message.answer(
+        "<b>Твои сессии:</b>\nВыбери, чтобы переключиться:",
+        parse_mode="HTML",
+        reply_markup=sessions_list_inline(user_sessions, page=1, total_pages=total_pages)
+    )
+
+
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Главная", "Home"}))
+async def chat_exit(message: Message, session: AsyncSession, state: FSMContext):
+    from keyboards.menus import main_menu
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    await state.clear()
+    await message.answer("Главное меню", reply_markup=main_menu(user.language))
+
+
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Сменить провайдера", "Switch provider"}))
+async def switch_provider_in_chat(message: Message, session: AsyncSession):
+    from keyboards.menus import providers_list_inline
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    result = await session.execute(
+        select(Provider).where(Provider.user_id == user.id)
+    )
+    providers = result.scalars().all()
+    if not providers:
+        await message.answer("У тебя пока нет провайдеров.")
+        return
+    await message.answer(
+        "Выбери активного провайдера:",
+        reply_markup=providers_list_inline(providers, action="switch")
+    )
+
+
+@router.message(StateFilter(ChatMode.active), F.text & ~F.text.startswith("/") & (F.text != "Сравнить") & (F.text != "Сменить провайдера") & (F.text != "Switch provider") & (F.text != "Compare"))
+async def handle_chat_mode_message(message: Message, session: AsyncSession, state: FSMContext):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    provider = await get_active_provider(session, user.id)
+    if not provider:
+        await message.answer("⚠️ Нет активного провайдера.")
+        return
+    await message.bot.send_chat_action(message.chat.id, "typing")
+    
+    # Получаем активную сессию для истории
+    chat_session = await get_or_create_active_session(session, user.id, provider.id)
+    history = await get_history(session, user.id, provider.id, provider.context_length, chat_type="dm")
+    
+    from services.ai_client import send_message_stream
+    stream_gen = send_message_stream(provider, history, message.text)
+    from keyboards.menus import chat_menu
+    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user))
+    if not reply.startswith("⚠"):
+        await save_messages(session, user.id, provider.id, message.text, reply, chat_type="dm", session_id=chat_session.id)
+    
+    # Авто-именование сессии
+    if chat_session.name == "Новый чат":
+        msgs = await get_session_messages(session, chat_session.id)
+        user_msgs = [m for m in msgs if m.role == "user"]
+        if len(user_msgs) >= 2:
+            await auto_name_session(session, chat_session.id, msgs)
+    
+    try:
+        await message.answer(reply_markup=chat_menu(user.language))
+    except:
+        pass
+
+@router.message(StateFilter(None), F.text & ~F.text.startswith("/"))
+async def handle_chat_message(message: Message, session: AsyncSession, state: FSMContext, bot_username: str | None = None):
     # Игнорируем кнопки меню
-    MENU_TEXTS = {"💬 Чат", "⚙️ Провайдеры", "🔙 Назад", "❌ Отмена"}
+    MENU_TEXTS = {"Чат", "Chat", "Провайдеры", "Providers", "Настройки", "Settings", "Назад", "Back", "❌ Отмена", "❌ Cancel", "Сравнить", "Compare", "Очистить историю", "Clear history", "Сессии", "Sessions", "Новый чат", "New chat", "Главная", "Home", "Помощь", "Help", "Вайбкодинг", "Vibe Coding", "Сменить провайдера", "Switch provider"}
     if message.text in MENU_TEXTS:
         return
 
     # Определяем тип чата
     chat_type = message.chat.type
+
+    # В ЛС вне чата — подсказка
+    if chat_type == "private":
+        await message.answer("Нажми «Чат» в меню, чтобы начать общение.")
+        return
 
     if chat_type in ("group", "supergroup"):
         # В группе проверяем условия ответа
@@ -697,7 +950,7 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
         else:
             await message.answer(
                 "У тебя нет активного провайдера.\n"
-                "Зайди в ⚙️ Провайдеры и добавь один."
+                "Зайди в Провайдеры и добавь один."
             )
         return
 
@@ -711,6 +964,9 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
 
     # Показываем «печатает...»
     await message.bot.send_chat_action(message.chat.id, "typing")
+
+    # Получаем активную сессию
+    chat_session = await get_or_create_active_session(session, api_owner.id, provider.id)
 
     # В группах — история по API-владельцу
     if chat_type in ("group", "supergroup"):
@@ -734,7 +990,8 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
     if not reply.startswith("⚠️"):
         await save_messages(session, api_owner.id, provider.id, message.text, reply,
                             chat_type=chat_type if chat_type in ("group", "supergroup") else "dm",
-                            chat_id=message.chat.id if chat_type in ("group", "supergroup") else None)
+                            chat_id=message.chat.id if chat_type in ("group", "supergroup") else None,
+                            session_id=chat_session.id)
 
     # В группах сохраняем BotResponse для reply-маршрутизации
     if chat_type in ("group", "supergroup") and last_msg:
