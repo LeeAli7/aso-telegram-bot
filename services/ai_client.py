@@ -2,7 +2,7 @@ import json
 import asyncio
 import logging
 import httpx
-from database.models import Provider, Message
+from database.models import Provider, Message, Model
 from dataclasses import dataclass
 from typing import Optional, AsyncIterator
 from services.ai_logger import log_ai_request
@@ -206,17 +206,19 @@ async def send_message(
     history: list[Message],
     user_text: str,
     user_id: int = 0,
+    model: Model | None = None,
 ) -> str:
     """Отправляет запрос к провайдеру (без стриминга)."""
     import time
     start = time.monotonic()
+    m = model or provider.active_model
     ai_provider = AIProvider(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
-        model=provider.model,
-        system_prompt=provider.system_prompt or "Your name is Aso. You are a helpful AI assistant created by Ali.",
-        temperature=provider.temperature,
-        context_length=provider.context_length,
+        model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
+        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
+        temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
+        context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
     )
 
     result = await ai_provider.generate_response(user_text, history)
@@ -225,7 +227,7 @@ async def send_message(
         asyncio.ensure_future(log_ai_request(
             user_id=user_id,
             provider_id=provider.id,
-            model=provider.model,
+            model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
             latency=latency,
             status="error" if result.startswith("⚠️") else "success",
             error_message=result if result.startswith("⚠️") else "",
@@ -238,18 +240,20 @@ async def send_message_stream(
     history: list,
     user_text: str,
     user_id: int = 0,
+    model: Model | None = None,
 ) -> AsyncIterator[tuple[str, str]]:
     """Отправляет запрос к провайдеру со стримингом."""
 
     import time
     start = time.monotonic()
+    m = model or provider.active_model
     ai_provider = AIProvider(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
-        model=provider.model,
-        system_prompt=provider.system_prompt or "Your name is Aso. You are a helpful AI assistant created by Ali.",
-        temperature=provider.temperature,
-        context_length=provider.context_length,
+        model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
+        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
+        temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
+        context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
     )
 
     collected = []
@@ -269,7 +273,7 @@ async def send_message_stream(
         asyncio.ensure_future(log_ai_request(
             user_id=user_id,
             provider_id=provider.id,
-            model=provider.model,
+            model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
             tokens_output=max(1, total_len // 4),
             latency=latency,
             status=status,

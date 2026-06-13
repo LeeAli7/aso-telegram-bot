@@ -1,5 +1,5 @@
 from aiogram import Router, F
-from aiogram.types import Message
+from aiogram.types import Message, CallbackQuery
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +8,7 @@ import asyncio
 import time
 import re
 
-from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse
+from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse, Model
 from keyboards.menus import main_menu, sessions_list_inline
 from services.ai_client import send_message
 from handlers.common import get_or_create_user, is_reasoning_enabled
@@ -857,24 +857,75 @@ async def chat_exit(message: Message, session: AsyncSession, state: FSMContext):
     await message.answer("Главное меню", reply_markup=main_menu(user.language))
 
 
-@router.message(StateFilter(ChatMode.active), F.text.in_({"Сменить провайдера", "Switch provider"}))
-async def switch_provider_in_chat(message: Message, session: AsyncSession):
-    from keyboards.menus import providers_list_inline
+@router.message(StateFilter(ChatMode.active), F.text.in_({"Сменить модель", "Switch model"}))
+async def switch_model_in_chat(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    result = await session.execute(
-        select(Provider).where(Provider.user_id == user.id)
-    )
-    providers = result.scalars().all()
-    if not providers:
+    provider = await get_active_provider(session, user.id)
+    if not provider:
         await message.answer("У тебя пока нет провайдеров.")
         return
+
+    models_result = await session.execute(
+        select(Model).where(
+            Model.provider_id == provider.id,
+            Model.user_id == user.id,
+        ).order_by(Model.is_default.desc(), Model.id)
+    )
+    models = models_result.scalars().all()
+    if not models:
+        await message.answer("У этого провайдера ещё нет моделей. Сначала добавь в Настройки → Провайдеры.")
+        return
+
+    from keyboards.menus import chat_models_switch_inline
     await message.answer(
-        "Выбери активного провайдера:",
-        reply_markup=providers_list_inline(providers, action="switch")
+        "Выбери модель:",
+        reply_markup=chat_models_switch_inline(models, provider.id, user.language or "ru")
     )
 
 
-@router.message(StateFilter(ChatMode.active), F.text & ~F.text.startswith("/") & (F.text != "Сравнить") & (F.text != "Сменить провайдера") & (F.text != "Switch provider") & (F.text != "Compare"))
+@router.callback_query(F.data.startswith("chat_switch_model:"))
+async def chat_select_model(callback: CallbackQuery, session: AsyncSession):
+    from keyboards.menus import chat_menu
+    await callback.answer()
+    model_id = int(callback.data.split(":")[1])
+    result = await session.execute(select(Model).where(Model.id == model_id))
+    model = result.scalar_one_or_none()
+    if not model:
+        await callback.message.edit_text("❌ Модель не найдена.")
+        return
+
+    provider_result = await session.execute(select(Provider).where(Provider.id == model.provider_id))
+    provider = provider_result.scalar_one_or_none()
+    if not provider:
+        await callback.message.edit_text("❌ Провайдер не найден.")
+        return
+
+    provider.active_model_id = model.id
+    await session.commit()
+    await callback.message.edit_text(
+        f"✅ Модель переключена на <b>{model.model_name}</b>"
+    )
+    await callback.message.answer(
+        f"Теперь активна модель <b>{model.model_name}</b>.",
+        reply_markup=chat_menu(provider.user.language if provider.user else "ru"),
+    )
+
+
+@router.callback_query(F.data == "chat_back_from_models")
+async def chat_back_from_models(callback: CallbackQuery, session: AsyncSession):
+    from keyboards.menus import chat_menu
+    await callback.answer()
+    result = await session.execute(select(User).where(User.telegram_id == callback.from_user.id))
+    user = result.scalar_one_or_none()
+    lang = user.language if user else "ru"
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(
+        "Главное меню чата:",
+        reply_markup=chat_menu(lang),
+    )
+
+
+@router.message(StateFilter(ChatMode.active), F.text & ~F.text.startswith("/") & (F.text != "Сравнить") & (F.text != "Сменить модель") & (F.text != "Switch model") & (F.text != "Compare"))
 async def handle_chat_mode_message(message: Message, session: AsyncSession, state: FSMContext):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     provider = await get_active_provider(session, user.id)
@@ -885,7 +936,7 @@ async def handle_chat_mode_message(message: Message, session: AsyncSession, stat
     
     # Получаем активную сессию для истории
     chat_session = await get_or_create_active_session(session, user.id, provider.id)
-    history = await get_history(session, user.id, provider.id, provider.context_length, chat_type="dm")
+    history = await get_history(session, user.id, provider.id, provider.active_model.context_length if provider.active_model else 20, chat_type="dm")
     
     from services.ai_client import send_message_stream
     stream_gen = send_message_stream(provider, history, message.text)
@@ -970,10 +1021,10 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
 
     # В группах — история по API-владельцу
     if chat_type in ("group", "supergroup"):
-        history = await get_history(session, api_owner.id, provider.id, provider.context_length,
+        history = await get_history(session, api_owner.id, provider.id, provider.active_model.context_length if provider.active_model else 20,
                                      chat_type="group", chat_id=message.chat.id)
     else:
-        history = await get_history(session, user.id, provider.id, provider.context_length)
+        history = await get_history(session, user.id, provider.id, provider.active_model.context_length if provider.active_model else 20)
 
     # Стриминг + отправка (без дублирования)
     from services.ai_client import send_message_stream

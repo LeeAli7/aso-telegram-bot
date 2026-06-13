@@ -1,4 +1,5 @@
 import json
+import sqlalchemy
 from sqlalchemy import (
     BigInteger, String, Float, Integer,
     Boolean, Text, DateTime, ForeignKey
@@ -29,6 +30,9 @@ class User(Base):
     providers: Mapped[list["Provider"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
+    models: Mapped[list["Model"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
     messages: Mapped[list["Message"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
@@ -41,6 +45,9 @@ class User(Base):
     )
     bot_responses: Mapped[list["BotResponse"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     chat_sessions: Mapped[list["ChatSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    modality_providers: Mapped[list["ModalityProvider"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Provider(Base):
@@ -52,13 +59,20 @@ class Provider(Base):
     api_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     base_url: Mapped[str] = mapped_column(String(256), nullable=False)
-    model: Mapped[str] = mapped_column(String(128), nullable=False)
-    system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
-    temperature: Mapped[float] = mapped_column(Float, default=0.7)
-    context_length: Mapped[int] = mapped_column(Integer, default=20)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    active_model_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("models.id"), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="providers")
+    models: Mapped[list["Model"]] = relationship(
+        back_populates="provider", cascade="all, delete-orphan",
+        foreign_keys="Model.provider_id",
+    )
+    active_model: Mapped["Model | None"] = relationship(
+        back_populates="active_for_providers",
+        foreign_keys=[active_model_id],
+        post_update=True,
+        lazy="selectin",
+    )
     messages: Mapped[list["Message"]] = relationship(
         back_populates="provider", cascade="all, delete-orphan"
     )
@@ -85,6 +99,57 @@ class Provider(Base):
         self.api_key = None
 
 
+class Model(Base):
+    """Модель у провайдера — настройки модели на конкретном сервере."""
+    __tablename__ = "models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    provider_id: Mapped[int] = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    temperature: Mapped[float] = mapped_column(Float, default=0.7)
+    context_length: Mapped[int] = mapped_column(Integer, default=20)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_vision: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_stt: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_tts: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_documents: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    user: Mapped["User"] = relationship(back_populates="models")
+    provider: Mapped["Provider"] = relationship(
+        back_populates="models",
+        foreign_keys=[provider_id],
+        lazy="joined",
+    )
+    active_for_providers: Mapped[list["Provider"]] = relationship(
+        back_populates="active_model",
+        foreign_keys="Provider.active_model_id",
+        post_update=True,
+    )
+
+    def get_api_key(self) -> str | None:
+        """Удобство: доступ к ключу провайдера через модель."""
+        return self.provider.get_api_key()
+
+
+class ModalityProvider(Base):
+    __tablename__ = "modality_providers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    modality: Mapped[str] = mapped_column(String(16), nullable=False)  # vision, stt, tts, documents
+    model_id: Mapped[int] = mapped_column(Integer, ForeignKey("models.id"), nullable=False)
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    user: Mapped["User"] = relationship(back_populates="modality_providers")
+    model: Mapped["Model"] = relationship(lazy="joined")
+
+    __table_args__ = (
+        sqlalchemy.UniqueConstraint("user_id", "modality", name="uq_user_modality"),
+    )
+
+
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
 
@@ -93,8 +158,8 @@ class ChatSession(Base):
     provider_id = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
     name = mapped_column(String(256), nullable=False, default="Новый чат")
     is_active = mapped_column(Boolean, default=True)
-    created_at = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     user = relationship("User", back_populates="chat_sessions")
     provider = relationship("Provider", back_populates="chat_sessions")

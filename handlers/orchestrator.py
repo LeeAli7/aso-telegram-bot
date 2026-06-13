@@ -277,7 +277,7 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
     active_session = await get_or_create_active_session(session, user.id, providers[0].id)
     history = await get_session_messages(session, active_session.id)
     # Обрезаем историю по минимальному context_length среди выбранных провайдеров
-    max_history = min((p.context_length or 20) for p in providers)
+    max_history = min((p.active_model.context_length if p.active_model else 20) for p in providers)
     history = history[-max_history:] if len(history) > max_history else history
     # Дополнительно ограничиваем общий размер текста (чтобы избежать 413)
     MAX_HISTORY_CHARS = 12000

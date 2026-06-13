@@ -3,6 +3,7 @@
 - Скачивание и кодирование изображений (base64) для vision API
 - Транскрипция голосовых через Whisper-совместимый endpoint
 - Чтение текстовых файлов для контекста
+- Поиск провайдера для модальности
 """
 
 import asyncio
@@ -13,6 +14,8 @@ import logging
 from pathlib import Path
 from aiogram import Bot
 from aiogram.types import PhotoSize, Voice, Document
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
@@ -318,3 +321,69 @@ async def send_vision_request_stream(
             yield (f"⚠️ Не удалось подключиться к {provider_base_url}.", "")
         else:
             yield (f"⚠️ Неожиданная ошибка: {last_error}", "")
+
+
+# ──────────────────────────────────────
+# Поиск провайдера для модальности
+# ──────────────────────────────────────
+
+MODALITY_MAP = {
+    "photo": "vision",
+    "animation": "vision",
+    "video": "vision",
+    "video_note": "vision",
+    "voice": "stt",
+    "document": "documents",
+}
+
+
+async def resolve_modality_provider(
+    session: AsyncSession, user_id: int, telegram_type: str
+) -> object | None:
+    """
+    Возвращает Model для заданного типа медиа, или None если не поддерживается.
+    telegram_type: 'photo', 'voice', 'animation', 'video', 'video_note', 'document'
+
+    Логика:
+    1. Основной провайдер → его active_model поддерживает модальность? → используем его
+    2. Нет → есть спец. модель (ModalityProvider)? → используем её
+    3. Нет → возвращаем None
+    """
+    from database.models import User, Provider, Model, ModalityProvider
+
+    modality = MODALITY_MAP.get(telegram_type, telegram_type)
+
+    # 1. Пробуем active_model основного провайдера
+    result = await session.execute(
+        select(Provider).where(
+            Provider.user_id == user_id,
+            Provider.is_active == True,
+        )
+    )
+    main_provider = result.scalar_one_or_none()
+
+    if main_provider and main_provider.active_model:
+        main_model = main_provider.active_model
+        supports = {
+            "vision": main_model.supports_vision,
+            "stt": main_model.supports_stt,
+            "tts": main_model.supports_tts,
+            "documents": main_model.supports_documents,
+        }
+        if supports.get(modality, False):
+            return main_model
+
+    # 2. Пробуем спец. модель (ModalityProvider)
+    result = await session.execute(
+        select(ModalityProvider).where(
+            ModalityProvider.user_id == user_id,
+            ModalityProvider.modality == modality,
+        )
+    )
+    mp = result.scalar_one_or_none()
+
+    if mp and mp.model:
+        return mp.model
+
+    # 3. Не поддерживается
+    return None

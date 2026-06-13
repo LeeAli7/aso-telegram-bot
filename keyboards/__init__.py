@@ -8,4 +8,9 @@ from .menus import (
     confirm_delete_inline,
     edit_provider_menu,
     edit_back_menu,
+    multimodal_menu,
+    multimodal_modality_inline,
+    models_list_inline,
+    model_actions_inline,
+    model_capabilities_inline,
 )

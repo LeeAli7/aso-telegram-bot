@@ -1,3 +1,4 @@
+import time
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
 from aiogram.filters import StateFilter, CommandStart, Command
@@ -6,17 +7,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from database.models import User
-from keyboards.menus import main_menu, settings_menu, language_inline
+from keyboards.menus import main_menu, settings_menu, language_inline, multimodal_menu
 from services.translations import tr
 
 router = Router()
 
+# In-memory кеш User: {telegram_id: (User, timestamp)}
+_user_cache: dict[int, tuple[User, float]] = {}
+_USER_CACHE_TTL = 30.0
 
-def is_reasoning_enabled(user: User) -> bool:
-    return user.show_reasoning
+
+def _cached_user(telegram_id: int) -> User | None:
+    entry = _user_cache.get(telegram_id)
+    if entry and time.time() - entry[1] < _USER_CACHE_TTL:
+        return entry[0]
+    return None
 
 
-async def get_or_create_user(session: AsyncSession, telegram_id: int, username: str | None, language: str = "ru") -> User:
+def _invalidate_user_cache(telegram_id: int):
+    _user_cache.pop(telegram_id, None)
+
+
+async def get_or_create_user(
+    session: AsyncSession, telegram_id: int, username: str | None,
+    language: str = "ru",
+) -> User:
+    cached = _cached_user(telegram_id)
+    if cached is not None:
+        return cached
+
     result = await session.execute(select(User).where(User.telegram_id == telegram_id))
     user = result.scalar_one_or_none()
 
@@ -26,7 +45,12 @@ async def get_or_create_user(session: AsyncSession, telegram_id: int, username: 
         await session.commit()
         await session.refresh(user)
 
+    _user_cache[telegram_id] = (user, time.time())
     return user
+
+
+def is_reasoning_enabled(user: User) -> bool:
+    return user.show_reasoning
 
 
 def _get_user_lang(user: User | None) -> str:
@@ -80,6 +104,18 @@ async def cmd_language(message: Message, session: AsyncSession):
         tr(lang, "language_title"),
         parse_mode="HTML",
         reply_markup=language_inline(lang)
+    )
+
+
+@router.message(StateFilter(None), F.text.in_({"Мультимодальность", "Multimodal"}))
+async def cmd_multimodal_settings(message: Message, session: AsyncSession):
+    result = await session.execute(select(User).where(User.telegram_id == message.from_user.id))
+    user = result.scalar_one_or_none()
+    lang = _get_user_lang(user)
+    await message.answer(
+        tr(lang, "multimodal_title"),
+        parse_mode="HTML",
+        reply_markup=multimodal_menu(lang)
     )
 
 

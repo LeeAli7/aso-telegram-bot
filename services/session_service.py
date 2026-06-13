@@ -65,7 +65,7 @@ async def set_active_session(
         raise ValueError("Сессия не принадлежит этому пользователю/провайдеру")
 
     target.is_active = True
-    target.updated_at = datetime.utcnow()
+    target.updated_at = datetime.now(timezone.utc)
     await session.commit()
     return target
 
@@ -141,7 +141,7 @@ async def auto_name_session(
     chat_session = await session.get(ChatSession, session_id)
     if chat_session and chat_session.name == "Новый чат":
         chat_session.name = name
-        chat_session.updated_at = datetime.utcnow()
+        chat_session.updated_at = datetime.now(timezone.utc)
         await session.commit()
 
     return name
@@ -202,6 +202,6 @@ async def rename_session(
     if chat_session is None or chat_session.user_id != user_id:
         return None
     chat_session.name = new_name.strip()[:256]
-    chat_session.updated_at = datetime.utcnow()
+    chat_session.updated_at = datetime.now(timezone.utc)
     await session.commit()
     return chat_session

@@ -5,6 +5,8 @@
 
 # Database
 bot.db
+bot.db-shm
+bot.db-wal
 
 # Cache
 __pycache__/
@@ -18,11 +20,13 @@ __pycache__/
 # Bot runtime
 bot.log
 logs/
+.circuit_breaker_state.json
 
 # Project data
 workspaces/
 
 # Temporary files
+(3
 nul
 user_pasted_clipboard*.txt
 _patch_*.py

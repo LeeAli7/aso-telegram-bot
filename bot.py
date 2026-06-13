@@ -11,6 +11,8 @@ from handlers.common import router as common_router
 from handlers.providers import router as providers_router
 from handlers.vibe import router as vibe_router
 from handlers.multimodal import router as multimodal_router
+from handlers.multimodal_settings import router as multimodal_settings_router
+from handlers.models import router as models_router
 from handlers.chat import router as chat_router
 from handlers.group_chat import router as group_chat_router
 from handlers.sessions import router as sessions_router
@@ -36,21 +38,26 @@ async def main():
     await init_db()
     logger.info("База данных инициализирована")
 
-    # Redis (опционально)
+    # Redis (опционально) — выбор storage для FSM
     if REDIS_ENABLED:
+        from aiogram.fsm.storage.redis import RedisStorage
         from services.redis_storage import get_redis
         try:
             r = await get_redis()
             await r.ping()
-            logger.info("Redis подключён")
+            logger.info("Redis подключён, использую RedisStorage")
+            storage = RedisStorage(r)
         except Exception as e:
             logger.warning("Redis недоступен: %s. Используется MemoryStorage.", e)
+            storage = MemoryStorage()
+    else:
+        storage = MemoryStorage()
 
     bot = Bot(token=BOT_TOKEN)
     bot_info = await bot.get_me()
     logger.info("Bot username: @%s", bot_info.username)
 
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=storage)
     dp.workflow_data["bot_username"] = f"@{bot_info.username}"
 
     dp.message.middleware(DbSessionMiddleware())
@@ -60,6 +67,8 @@ async def main():
     dp.include_router(providers_router)
     dp.include_router(vibe_router)
     dp.include_router(multimodal_router)
+    dp.include_router(multimodal_settings_router)
+    dp.include_router(models_router)
     dp.include_router(orchestrator_router)
     dp.include_router(chat_router)
     dp.include_router(sessions_router)

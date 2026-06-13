@@ -92,10 +92,11 @@ MAX_HISTORY = 20  # сообщений в вайб-истории
 # Вспомогательные функции
 # ──────────────────────────────────────
 
-async def get_vibe_session(session: AsyncSession, user_id: int) -> VibeSession | None:
-    result = await session.execute(
-        select(VibeSession).where(VibeSession.user_id == user_id)
-    )
+async def get_vibe_session(session: AsyncSession, user_id: int, for_update: bool = False) -> VibeSession | None:
+    q = select(VibeSession).where(VibeSession.user_id == user_id)
+    if for_update:
+        q = q.with_for_update()
+    result = await session.execute(q)
     return result.scalar_one_or_none()
 
 
@@ -206,7 +207,7 @@ async def vibe_project_description(message: Message, state: FSMContext, session:
     await session.flush()
 
     # Создаём вайб-сессию
-    existing_vibe = await get_vibe_session(session, user.id)
+    existing_vibe = await get_vibe_session(session, user.id, for_update=True)
     if existing_vibe:
         existing_vibe.project_id = project.id
         existing_vibe.history_json = "[]"
@@ -280,7 +281,7 @@ async def vibe_menu_back_cb(callback: CallbackQuery, session: AsyncSession):
 async def vibe_back_to_project_cb(callback: CallbackQuery, session: AsyncSession):
     """Возврат из списка файлов к деталям проекта."""
     user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await callback.answer(tr(user, "vibe_no_active_project"), show_alert=True)
         return
@@ -417,7 +418,7 @@ async def vibe_restart_session(callback: CallbackQuery, session: AsyncSession, s
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Дерево файлов", "File tree"}))
 async def vibe_show_tree(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"), reply_markup=vibe_menu(lang=user.language))
         return
@@ -442,7 +443,7 @@ async def vibe_show_tree(message: Message, session: AsyncSession):
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Файлы", "Files"}))
 async def vibe_file_list(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"), reply_markup=vibe_menu(lang=user.language))
         return
@@ -486,7 +487,7 @@ def _resolve_vfb_callback(callback: CallbackQuery) -> tuple[str | None, str]:
 async def _get_vibe_project(callback: CallbackQuery, session: AsyncSession):
     """Возвращает (vibe_session, project) или (None, None)."""
     user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await callback.answer(tr(user, "vibe_no_active_project"), show_alert=True)
         return None, None
@@ -499,7 +500,7 @@ async def _get_vibe_project(callback: CallbackQuery, session: AsyncSession):
 @router.callback_query(F.data == "vibe_files_list")
 async def vibe_files_list_cb(callback: CallbackQuery, session: AsyncSession):
     user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await callback.answer(tr(user, "vibe_no_active_project"), show_alert=True)
         return
@@ -620,7 +621,7 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Скачать проект", "Download project"}))
 async def vibe_download_current(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"))
         return
@@ -636,7 +637,7 @@ async def vibe_download_current(message: Message, session: AsyncSession):
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Удалить проект", "Delete project"}))
 async def vibe_delete_current_prompt(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"))
         return
@@ -725,7 +726,7 @@ async def vibe_confirm_delete_cb(callback: CallbackQuery, session: AsyncSession,
     shutil.rmtree(project.path, ignore_errors=True)
 
     # Удаляем вайб-сессию если она на этот проект
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if vibe and vibe.project_id == project_id:
         await session.delete(vibe)
         await state.clear()
@@ -797,7 +798,7 @@ async def _launch_pty(message: Message, user_id: int, chat_id: int,
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Запустить", "Run"}))
 async def vibe_run_prompt(message: Message, session: AsyncSession, state: FSMContext):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"), reply_markup=vibe_menu(lang=user.language))
         return
@@ -879,7 +880,7 @@ async def cmd_ps(message: Message, session: AsyncSession | None, state: FSMConte
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Терминал", "Terminal"}))
 async def vibe_terminal_button(message: Message, session: AsyncSession, state: FSMContext):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await message.answer(tr(user, "vibe_no_active_project"), reply_markup=vibe_menu(lang=user.language))
         return
@@ -903,7 +904,7 @@ async def vibe_terminal_button(message: Message, session: AsyncSession, state: F
 @router.callback_query(F.data == "vibe_terminal_start")
 async def vibe_terminal_start_cb(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
     user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await callback.answer(tr(user, "vibe_no_active_project"), show_alert=True)
         return
@@ -1080,7 +1081,7 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         )
         return
 
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         await state.clear()
         await message.answer(tr(user, "vibe_no_active_project"), reply_markup=vibe_menu(user.language))
@@ -1114,10 +1115,10 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         async for chunk in send_vision_request_stream(
             provider_base_url=provider.base_url,
             provider_api_key=api_key,
-            model=provider.model,
+            model=provider.active_model.model_name if provider.active_model else "unknown",
             system_prompt="",
             messages=ai_messages,
-            temperature=provider.temperature,
+            temperature=provider.active_model.temperature if provider.active_model else 0.7,
         ):
             yield chunk
 
@@ -1278,7 +1279,7 @@ async def vibe_upload_zip(message: Message, session: AsyncSession, state: FSMCon
     await session.flush()
 
     # Переключаем вайб-сессию
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if vibe:
         vibe.project_id = project.id
         vibe.history_json = "[]"
@@ -1300,7 +1301,7 @@ async def vibe_upload_zip(message: Message, session: AsyncSession, state: FSMCon
 async def vibe_upload_file_to_project(message: Message, session: AsyncSession, state: FSMContext):
     """Помещает присланный файл в папку активного проекта."""
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
-    vibe = await get_vibe_session(session, user.id)
+    vibe = await get_vibe_session(session, user.id, for_update=True)
     if not vibe:
         return
 

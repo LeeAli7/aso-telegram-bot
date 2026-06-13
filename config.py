@@ -15,9 +15,15 @@ if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан в .env файле")
 
 # ── Database ──
-DATABASE_PATH = os.path.join(current_dir, "bot.db")
+# База данных за пределами OneDrive — иначе SQLite тормозит из-за синхронизации
+_LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+DATABASE_DIR = os.path.join(_LOCALAPPDATA, "z-isxod-bot")
+DATABASE_PATH = os.path.join(DATABASE_DIR, "bot.db")
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{DATABASE_PATH}")
 DATABASE_DRIVER = "postgresql" if "postgresql" in DATABASE_URL else "sqlite"
+
+# Старый путь (на OneDrive) — для авто-миграции
+OLD_DATABASE_PATH = os.path.join(current_dir, "bot.db")
 
 # ── Redis (optional) ──
 REDIS_URL = os.getenv("REDIS_URL", "")
@@ -43,12 +49,12 @@ def get_encryption_key() -> str:
             _ENCRYPTION_KEY = f.read().strip()
         return _ENCRYPTION_KEY
 
-    from cryptography.fernet import Fernet
-    key = Fernet.generate_key().decode()
-    with open(key_file, "w") as f:
-        f.write(key)
-    _ENCRYPTION_KEY = key
-    return key
+    raise RuntimeError(
+        "ENCRYPTION_SECRET_KEY не задан. Установи переменную окружения ENCRYPTION_SECRET_KEY "
+        "или создай файл .crypto_key со строкой ключа (Fernet-совместимый, 32 байта в base64).\n"
+        "Пример генерации:\n"
+        "  python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\" > .crypto_key"
+    )
 
 
 BOT_NAME = os.getenv("BOT_NAME", "Aso")
