@@ -1,10 +1,11 @@
 """Базовый класс для AI провайдеров."""
 import abc
-import time
-from dataclasses import dataclass, field
-from typing import AsyncIterator, Optional
+import logging
+from dataclasses import dataclass
+from typing import Optional, AsyncIterator
+from services.translations import tr
 
-
+logger = logging.getLogger(__name__)
 @dataclass
 class ProviderConfig:
     base_url: str
@@ -38,22 +39,22 @@ class BaseAIProvider(abc.ABC):
         self.config = config
 
     @abc.abstractmethod
-    async def generate(self, messages: list[dict], user_id: int = 0) -> ProviderResponse:
+    async def generate(self, messages: list[dict], user_id: int = 0, lang: str = "ru") -> ProviderResponse:
         ...
 
     @abc.abstractmethod
-    async def stream(self, messages: list[dict], user_id: int = 0) -> AsyncIterator[tuple[str, str]]:
+    async def stream(self, messages: list[dict], user_id: int = 0, lang: str = "ru") -> AsyncIterator[tuple[str, str]]:
         ...
 
     async def list_models(self) -> list[str]:
         return [self.config.model]
 
-    def validate(self) -> Optional[str]:
+    def validate(self, lang: str = "ru") -> Optional[str]:
         """Проверяет конфигурацию. Возвращает None если всё ок, иначе строку ошибки."""
         if not self.config.base_url:
-            return "Base URL не указан"
+            return tr(lang, "provider_err_no_base_url")
         if not self.config.api_key:
-            return "API Key не указан"
+            return tr(lang, "provider_err_no_api_key")
         if not self.config.model:
-            return "Model не указана"
+            return tr(lang, "provider_err_no_model")
         return None

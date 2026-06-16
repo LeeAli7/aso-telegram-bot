@@ -39,7 +39,7 @@ router = Router()
 logger = logging.getLogger(__name__)
 
 
-async def _download_media(bot, file_id) -> tuple[bytes, str | None]:
+async def _download_media(bot, file_id, lang: str = "ru") -> tuple[bytes, str | None]:
     """Скачивает медиа-файл. Возвращает (bytes, error_message)."""
     try:
         tg_file = await bot.get_file(file_id)
@@ -47,10 +47,10 @@ async def _download_media(bot, file_id) -> tuple[bytes, str | None]:
         await bot.download_file(tg_file.file_path, destination=buf)
         return buf.getvalue(), None
     except TelegramBadRequest:
-        return b'', "Файл недоступен (возможно, удалён или истёк)."
+        return b'', tr(lang, "file_unavailable")
     except Exception as e:
         logger.exception("Media download failed")
-        return b'', f"Ошибка при скачивании файла: {e}"
+        return b'', tr(lang, "download_error", error=e)
 
 
 # ──────────────────────────────────────
@@ -76,23 +76,23 @@ async def handle_photo(message: Message, session: AsyncSession, state: FSMContex
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     if not message.photo:
-        await message.answer("⚠️ Не удалось получить фото.")
+        await message.answer(tr(lang, "failed_get_photo"))
         return
     photo = message.photo[-1]
-    img_bytes, error = await _download_media(message.bot, photo.file_id)
+    img_bytes, error = await _download_media(message.bot, photo.file_id, lang)
     if error:
         await message.answer(f"⚠️ {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
-    caption = message.caption or "Опиши это изображение."
+    caption = message.caption or tr(lang, "mm_default_photo_prompt")
 
     history = await get_history(session, user.id, model.provider.id, model.context_length)
     history_dicts = [{"role": m.role, "content": m.content} for m in history]
 
     vision_messages = build_vision_payload(history_dicts, caption, b64, "image/jpeg")
 
-    status_msg = await message.answer("🖼️ <i>Анализирую изображение...</i>", parse_mode="HTML")
+    status_msg = await message.answer(tr(lang, "analyzing_image"), parse_mode="HTML")
 
     reply = await send_vision_request(
         provider_base_url=model.provider.base_url,
@@ -136,26 +136,26 @@ async def handle_voice(message: Message, session: AsyncSession, state: FSMContex
         voice=message.voice,
         provider_base_url=model.provider.base_url,
         provider_api_key=model.get_api_key(),
+        lang=lang,
     )
 
     if transcript.startswith("⚠️"):
         await message.answer(
             f"{transcript}\n\n"
-            "ℹ️ Whisper недоступен у этого провайдера. "
-            "Попробуй написать текстом или подключи провайдер с поддержкой Whisper."
+            + tr(lang, "whisper_unavailable")
         )
         return
 
     await message.answer(
-        f"🎤 <i>Расшифровка:</i> {transcript}",
+        tr(lang, "transcription_label") + " " + transcript,
         parse_mode="HTML"
     )
     await asyncio.sleep(0.3)
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     history = await get_history(session, user.id, model.provider.id, model.context_length)
-    stream_gen = send_message_stream(model.provider, history, transcript, model=model)
-    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user))
+    stream_gen = send_message_stream(model.provider, history, transcript, model=model, lang=lang)
+    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
 
     if not reply.startswith("⚠️"):
         await save_messages(session, user.id, model.provider.id, f"[Голосовое] {transcript}", reply)
@@ -184,16 +184,16 @@ async def handle_animation(message: Message, session: AsyncSession, state: FSMCo
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     anim = message.animation
-    img_bytes, error = await _download_media(message.bot, anim.file_id)
+    img_bytes, error = await _download_media(message.bot, anim.file_id, lang)
     if error:
         await message.answer(f"⚠️ {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
     media_type = anim.mime_type or "video/mp4"
-    caption = message.caption or "Опиши эту анимацию. Что на ней происходит?"
+    caption = message.caption or tr(lang, "mm_default_animation_prompt")
 
-    status_msg = await message.answer("🖼️ <i>Анализирую анимацию...</i>", parse_mode="HTML")
+    status_msg = await message.answer(tr(lang, "analyzing_animation"), parse_mode="HTML")
 
     vision_messages = [{
         "role": "user",
@@ -234,7 +234,7 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
 
     if not model:
         await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
+            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
         )
         return
 
@@ -243,7 +243,7 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
     video = message.video
     caption = message.caption or ""
 
-    video_bytes, error = await _download_media(message.bot, video.file_id)
+    video_bytes, error = await _download_media(message.bot, video.file_id, lang)
     if error:
         await message.answer(f"⚠️ {error}")
         return
@@ -251,9 +251,9 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
     if len(video_bytes) <= 15 * 1024 * 1024:
         b64 = base64.b64encode(video_bytes).decode('utf-8')
         media_type = video.mime_type or "video/mp4"
-        prompt = caption or "Опиши это видео. Что на нём происходит, какие ключевые моменты?"
+        prompt = caption or tr(lang, "mm_default_video_prompt")
 
-        status_msg = await message.answer("🎬 <i>Анализирую видео...</i>", parse_mode="HTML")
+        status_msg = await message.answer(tr(lang, "analyzing_video"), parse_mode="HTML")
 
         vision_messages = [{
             "role": "user",
@@ -275,10 +275,7 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
         if not reply.startswith("⚠️"):
             await save_messages(session, user.id, model.provider.id, f"[Видео] {caption}", reply)
     else:
-        await message.answer(
-            "🎬 Видео слишком большое для прямой отправки.\n"
-            "Пришли, пожалуйста, скриншот или опиши текстом, что хочешь узнать."
-        )
+        await message.answer(tr(lang, "video_too_large"))
         return
 
     await send_non_streaming_reply(status_msg, reply)
@@ -300,27 +297,27 @@ async def handle_video_note(message: Message, session: AsyncSession, state: FSMC
 
     if not model:
         await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
+            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
         )
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     video_note = message.video_note
-    img_bytes, error = await _download_media(message.bot, video_note.file_id)
+    img_bytes, error = await _download_media(message.bot, video_note.file_id, lang)
     if error:
         await message.answer(f"⚠️ {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
 
-    status_msg = await message.answer("🎬 <i>Анализирую видеосообщение...</i>", parse_mode="HTML")
+    status_msg = await message.answer(tr(lang, "analyzing_video_note"), parse_mode="HTML")
 
     vision_messages = [{
         "role": "user",
         "content": [
             {"type": "image_url", "image_url": {"url": f"data:video/mp4;base64,{b64}"}},
-            {"type": "text", "text": "Опиши это видеосообщение. Что на нём происходит?"},
+            {"type": "text", "text": tr(lang, "mm_default_video_note_prompt")},
         ]
     }]
 
@@ -351,7 +348,21 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "document")
+
+    # Используем активную модель основного провайдера (без модальности)
+    provider_result = await session.execute(
+        select(Provider).where(
+            Provider.user_id == user.id,
+            Provider.is_active == True,
+        )
+    )
+    provider = provider_result.scalar_one_or_none()
+    if not provider or not provider.active_model:
+        await message.answer(
+            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_documents"))
+        )
+        return
+    model = provider.active_model
 
     if not model:
         await message.answer(
@@ -373,21 +384,21 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
         ) + f"Файл `{file_name}`:\n```\n{content}\n```"
 
         history = await get_history(session, user.id, model.provider.id, model.context_length)
-        stream_gen = send_message_stream(model.provider, history, user_prompt, model=model)
-        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user))
+        stream_gen = send_message_stream(model.provider, history, user_prompt, model=model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
 
         if not reply.startswith("⚠️"):
             await save_messages(session, user.id, model.provider.id, f"[Файл: {file_name}] {caption}", reply)
 
     elif file_type == 'image':
         media_type, b64 = content.split('|', 1)
-        user_text = caption or "Опиши это изображение."
+        user_text = caption or tr(lang, "mm_default_photo_prompt")
 
         history = await get_history(session, user.id, model.provider.id, model.context_length)
         history_dicts = [{"role": m.role, "content": m.content} for m in history]
         vision_messages = build_vision_payload(history_dicts, user_text, b64, media_type)
 
-        status_msg = await message.answer("🖼️ <i>Анализирую изображение...</i>", parse_mode="HTML")
+        status_msg = await message.answer(tr(lang, "analyzing_image"), parse_mode="HTML")
 
         reply = await send_vision_request(
             provider_base_url=model.provider.base_url,
@@ -405,17 +416,16 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
 
     elif file_type == 'zip':
         await message.answer(
-            f"📦 Получен архив <code>{file_name}</code>.\n\n"
-            "Чтобы импортировать его как проект — перейди в Вайбкодинг и отправь архив там.",
+            tr(lang, "archive_received", file_name=file_name),
             parse_mode="HTML"
         )
 
     elif file_type == 'video':
         b64 = content
-        user_text = caption or "Опиши это видео. Что на нём происходит?"
+        user_text = caption or tr(lang, "mm_default_video_prompt_short")
         media_type = doc.mime_type or "video/mp4"
 
-        status_msg = await message.answer("🎬 <i>Анализирую видео...</i>", parse_mode="HTML")
+        status_msg = await message.answer(tr(lang, "analyzing_video"), parse_mode="HTML")
 
         vision_messages = [{
             "role": "user",
@@ -454,10 +464,11 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
 
             if response.status_code == 200:
                 transcript = response.json().get("text", "").strip()
-                user_text = f"{caption}\n\nРасшифровка аудио:\n{transcript}" if caption else f"Расшифровка аудио:\n{transcript}"
+                trans_header = tr(lang, "mm_audio_transcript_header", transcript=transcript)
+                user_text = f"{caption}\n\n{trans_header}" if caption else trans_header
 
                 history = await get_history(session, user.id, model.provider.id, model.context_length)
-                reply = await send_message(model.provider, history, user_text, model=model)
+                reply = await send_message(model.provider, history, user_text, model=model, lang=lang)
 
                 if not reply.startswith("⚠️"):
                     await save_messages(session, user.id, model.provider.id, f"[Аудио: {file_name}]", reply)
@@ -466,17 +477,15 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
                 await async_send_chunks(message, html_reply, delay=0.4, parse_mode="HTML")
             else:
                 await message.answer(
-                    f"⚠️ Не удалось расшифровать аудио (ошибка {response.status_code}).\n"
-                    "Провайдер не поддерживает Whisper."
+                    tr(lang, "audio_transcription_failed", status_code=response.status_code)
                 )
         except Exception as e:
             logger.exception("Audio transcription failed")
-            await message.answer(f"⚠️ Ошибка при расшифровке аудио: {e}")
+            await message.answer(tr(lang, "audio_transcription_error", error=e))
 
     else:
         await message.answer(
-            f"📎 Файл <code>{file_name}</code> получен, но этот тип не поддерживается напрямую.\n"
-            "Попробуй отправить .txt, .py, .js, .md или изображение.",
+            tr(lang, "unsupported_file", file_name=file_name),
             parse_mode="HTML"
         )
 
@@ -503,36 +512,36 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
 
     vibe_sesh = await get_vibe_session(session, user.id)
     if not vibe_sesh or not vibe_sesh.active_project:
-        await message.answer("❌ Нет активного проекта в вайб-режиме.")
+        await message.answer(tr(lang, "vibe_no_active_project"))
         return
 
     project = await get_project_by_id(session, vibe_sesh.active_project, user.id)
     if not project:
-        await message.answer("❌ Проект не найден.")
+        await message.answer(tr(lang, "vibe_project_not_found"))
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     photo = message.photo[-1]
-    caption = message.caption or "Опиши это изображение в контексте проекта."
+    caption = message.caption or tr(lang, "mm_default_vibe_image_prompt")
 
-    img_bytes, error = await _download_media(message.bot, photo.file_id)
+    img_bytes, error = await _download_media(message.bot, photo.file_id, lang)
     if error:
         await message.answer(f"⚠️ {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
 
-    status_msg = await message.answer("🖼️ <i>Анализирую изображение в контексте проекта...</i>", parse_mode="HTML")
+    status_msg = await message.answer(tr(lang, "analyzing_image_project"), parse_mode="HTML")
 
     # Build project context
     project_context = ""
     try:
-        project_context = await get_project_tree(project)
+        project_context = get_project_tree(project.path, lang=lang)
     except Exception:
         pass
 
-    system_prompt = await build_system_prompt(project, model_obj.system_prompt or "")
+    system_prompt = build_system_prompt(project, lang=lang)
     full_caption = f"{project_context}\n\nПользователь прислал изображение с подписью: {caption}"
 
     vision_messages = [{
@@ -550,10 +559,11 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
         system_prompt=system_prompt,
         messages=vision_messages,
         temperature=model_obj.temperature,
+        lang=lang,
     )
 
     # Parse response for vibe mode
-    parsed = parse_ai_response(reply)
+    parsed = parse_ai_response(reply, lang=lang)
     if parsed.get("messages"):
         await message.answer(parsed["messages"][:4000], reply_markup=vibe_menu(lang))
     else:
@@ -585,7 +595,7 @@ async def vibe_handle_voice(message: Message, session: AsyncSession, state: FSMC
 
     vibe_sesh = await get_vibe_session(session, user.id)
     if not vibe_sesh or not vibe_sesh.active_project:
-        await message.answer("❌ Нет активного проекта в вайб-режиме.")
+        await message.answer(tr(lang, "vibe_no_active_project"))
         return
 
     await message.bot.send_chat_action(message.chat.id, "typing")
@@ -595,18 +605,19 @@ async def vibe_handle_voice(message: Message, session: AsyncSession, state: FSMC
         voice=message.voice,
         provider_base_url=model_obj.provider.base_url,
         provider_api_key=model_obj.get_api_key(),
+        lang=lang,
     )
 
     if transcript.startswith("⚠️"):
         await message.answer(f"{transcript}")
         return
 
-    await message.answer(f"🎤 <i>Расшифровка:</i> {transcript}", parse_mode="HTML")
+    await message.answer(tr(lang, "transcription_label") + " " + transcript, parse_mode="HTML")
     await asyncio.sleep(0.3)
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     history = await load_history(session, vibe_sesh.id)
-    stream_gen = send_message_stream(model_obj.provider, history, transcript, model=model_obj)
-    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user))
+    stream_gen = send_message_stream(model_obj.provider, history, transcript, model=model_obj, lang=lang)
+    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
 
     await save_history(session, vibe_sesh.id, f"[Голосовое] {transcript}", reply)

@@ -8,6 +8,7 @@ import time
 import json
 import os
 import logging
+from services.translations import tr
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -123,17 +124,13 @@ class CircuitBreaker:
             state.blocked_until = 0
             self._save()
 
-    def blocked_message(self, provider_id: int) -> str | None:
+    def blocked_message(self, provider_id: int, lang: str = "ru") -> str | None:
         state = self._states.get(provider_id)
         if state is None:
             state = self._states.setdefault(provider_id, CircuitState())
         if state.is_open:
             remaining = int(state.blocked_until - time.time())
-            return (
-                f"⚠️ Провайдер временно недоступен "
-                f"(слишком много ошибок).\n"
-                f"Попробуй через {max(1, remaining)} сек."
-            )
+            return tr(lang, "provider_temporarily_blocked", remaining=max(1, remaining))
         return None
 
 

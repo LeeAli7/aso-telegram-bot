@@ -267,11 +267,11 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
             f"<b>{model.model_name}</b>\n"
             f"{tr(lang, 'models_field_temperature')}: {model.temperature}\n"
             f"{tr(lang, 'models_field_context')}: {model.context_length}\n"
-            f"{tr(lang, 'models_field_default')}: {'✅' if model.is_default else '—'}\n"
-            f"📷 {model.supports_vision} | "
-            f"🎤 STT: {model.supports_stt} | "
-            f"🔊 TTS: {model.supports_tts} | "
-            f"📄 Docs: {model.supports_documents}",
+            f"{tr(lang, 'models_field_default')}: {'да' if model.is_default else '—'}\n"
+            f"V: {model.supports_vision} | "
+            f"STT: {model.supports_stt} | "
+            f"TTS: {model.supports_tts} | "
+            f"D: {model.supports_documents}",
             parse_mode="HTML",
             reply_markup=model_actions_inline(model, lang),
         )

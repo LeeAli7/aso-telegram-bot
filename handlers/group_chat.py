@@ -15,20 +15,15 @@ from sqlalchemy import select
 
 from database.models import User, Provider, GroupSetting
 from handlers.common import get_or_create_user
+from services.translations import tr
 
 router = Router()
 
 
 @router.message(CommandStart(), F.chat.type.in_(('group', 'supergroup')))
-async def handle_group_start(message: Message):
-    await message.answer(
-        "Привет! Я AI-бот этой группы.\n\n"
-        "Чтобы я отвечал, упомяни меня по имени: Асо, Асик и т.д.\n"
-        "Или ответь на моё сообщение — я тоже среагирую.\n\n"
-        "Команды:\n"
-        "/public — включить/выключить СВОЙ публичный режим\n"
-        "/public_status — кто в группе расшарил свой API"
-    )
+async def handle_group_start(message: Message, session: AsyncSession):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    await message.answer(tr(user, "group_start"))
 
 
 @router.message(Command("public"), F.chat.type.in_(('group', 'supergroup')))
@@ -51,7 +46,7 @@ async def toggle_public_mode(message: Message, session: AsyncSession):
     if setting:
         setting.public_mode = not setting.public_mode
         await session.commit()
-        status = "✅ включён" if setting.public_mode else "❌ выключен"
+        status = tr(user, "public_on") if setting.public_mode else tr(user, "public_off")
     else:
         # Создаём новую настройку
         setting = GroupSetting(
@@ -62,18 +57,18 @@ async def toggle_public_mode(message: Message, session: AsyncSession):
         )
         session.add(setting)
         await session.commit()
-        status = "✅ включён"
+        status = tr(user, "public_on")
 
     await message.reply(
-        f"Твой публичный режим: {status}.\n\n"
-        f"Когда включён — другие участники могут использовать твой API "
-        f"(отвечая на твои сообщения или если у них нет своего)."
+        tr(user, "group_public_status", status=status),
     )
 
 
 @router.message(Command("public_status"), F.chat.type.in_(('group', 'supergroup')))
 async def public_status(message: Message, session: AsyncSession):
     group_id = message.chat.id
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    lang = user.language or "ru"
 
     result = await session.execute(
         select(GroupSetting).where(GroupSetting.group_id == group_id)
@@ -81,10 +76,10 @@ async def public_status(message: Message, session: AsyncSession):
     settings = result.scalars().all()
 
     if not settings:
-        await message.reply("ℹ️ Никто в группе не включил публичный режим.")
+        await message.reply(tr(lang, "group_public_nobody"))
         return
 
-    lines = ["👥 <b>Публичный доступ в группе:</b>\n"]
+    lines = [tr(lang, "group_public_title") + "\n"]
     for s in settings:
         if not s.public_mode:
             continue
@@ -96,7 +91,7 @@ async def public_status(message: Message, session: AsyncSession):
             select(Provider).where(Provider.user_id == s.owner_id, Provider.is_active == True)
         )
         active_prov = prov_result.scalar_one_or_none()
-        model_info = f" ({active_prov.model})" if active_prov else " (нет активного провайдера)"
+        model_info = f" ({active_prov.model})" if active_prov else tr(lang, "group_public_no_provider")
 
         lines.append(f"• @{name}{model_info}")
 
@@ -107,10 +102,10 @@ async def public_status(message: Message, session: AsyncSession):
             continue
         owner_user = await session.get(User, s.owner_id)
         name = (owner_user.username or f"ID:{s.owner_telegram_id}") if owner_user else "—"
-        off_lines.append(f"• @{name} — выключен")
+        off_lines.append(f"• @{name} — {tr(lang, 'public_disabled')}")
 
     result_text = "\n".join(lines)
     if off_lines:
-        result_text += "\n\n🔒 <i>Выключен:</i>\n" + "\n".join(off_lines)
+        result_text += "\n\n" + tr(lang, "group_public_disabled_label") + "\n" + "\n".join(off_lines)
 
     await message.reply(result_text, parse_mode="HTML")

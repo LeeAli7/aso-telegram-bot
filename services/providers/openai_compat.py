@@ -9,6 +9,7 @@ from typing import AsyncIterator
 from services.providers.base import BaseAIProvider, ProviderConfig, ProviderResponse
 from services.circuit_breaker import get_circuit_breaker
 from services.ai_logger import log_ai_request
+from services.translations import tr
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +53,12 @@ class OpenAICompatibleProvider(BaseAIProvider):
                     raise
         raise last_exc or RuntimeError("Max retries exceeded")
 
-    async def generate(self, messages: list[dict], user_id: int = 0) -> ProviderResponse:
+    async def generate(self, messages: list[dict], user_id: int = 0, lang: str = "ru") -> ProviderResponse:
         start = time.monotonic()
         provider_id = getattr(self, "_provider_id", 0)
         cb = get_circuit_breaker()
 
-        blocked_msg = cb.blocked_message(provider_id)
+        blocked_msg = cb.blocked_message(provider_id, lang=lang)
         if blocked_msg:
             return ProviderResponse(content=blocked_msg, status="error", latency=0)
 
@@ -90,23 +91,23 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 cb.record_failure(provider_id)
                 error_msg = self._extract_error(resp)
                 response = ProviderResponse(
-                    content=f"⚠️ Ошибка {resp.status_code}: {error_msg}",
+                    content=tr(lang, "ai_error_status", status_code=resp.status_code, error_msg=error_msg),
                     status="error",
                     latency=latency,
                 )
         except httpx.TimeoutException:
             cb.record_failure(provider_id)
-            response = ProviderResponse(content="⚠️ Провайдер не ответил вовремя (timeout 180s).", status="error")
+            response = ProviderResponse(content=tr(lang, "ai_error_timeout"), status="error")
         except httpx.ConnectError:
             cb.record_failure(provider_id)
             response = ProviderResponse(
-                content=f"⚠️ Не удалось подключиться к {self.config.base_url}. Проверь URL.",
+                content=tr(lang, "ai_error_connection", base_url=self.config.base_url),
                 status="error",
             )
         except Exception as e:
             cb.record_failure(provider_id)
             logger.exception("Unexpected error")
-            response = ProviderResponse(content=f"⚠️ Неожиданная ошибка: {e}", status="error")
+            response = ProviderResponse(content=tr(lang, "ai_error_unexpected", error=e), status="error")
 
         if user_id and provider_id:
             asyncio.ensure_future(log_ai_request(
@@ -121,11 +122,11 @@ class OpenAICompatibleProvider(BaseAIProvider):
             ))
         return response
 
-    async def stream(self, messages: list[dict], user_id: int = 0) -> AsyncIterator[tuple[str, str]]:
+    async def stream(self, messages: list[dict], user_id: int = 0, lang: str = "ru") -> AsyncIterator[tuple[str, str]]:
         provider_id = getattr(self, "_provider_id", 0)
         cb = get_circuit_breaker()
 
-        blocked_msg = cb.blocked_message(provider_id)
+        blocked_msg = cb.blocked_message(provider_id, lang=lang)
         if blocked_msg:
             yield (blocked_msg, "")
             return
@@ -162,7 +163,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
                             cb.record_failure(provider_id)
                             status = "error"
                             error_message = error_msg
-                            yield (f"⚠️ Ошибка {resp.status_code}: {error_msg}", "")
+                            yield (tr(lang, "ai_error_status", status_code=resp.status_code, error_msg=error_msg), "")
                             return
 
                         cb.record_success(provider_id)
@@ -193,10 +194,10 @@ class OpenAICompatibleProvider(BaseAIProvider):
                     status = "error"
                     if isinstance(e, httpx.TimeoutException):
                         error_message = "timeout"
-                        yield ("⚠️ Провайдер не ответил вовремя (timeout 180s).", "")
+                        yield (tr(lang, "ai_error_timeout"), "")
                     else:
                         error_message = "connect_error"
-                        yield (f"⚠️ Не удалось подключиться к {self.config.base_url}.", "")
+                        yield (tr(lang, "ai_error_connection", base_url=self.config.base_url), "")
                     self._log_stream_result(user_id, provider_id, start, collected, status, error_message)
 
     def _log_stream_result(self, user_id: int, provider_id: int, start: float, collected: list[str], status: str, error_message: str):

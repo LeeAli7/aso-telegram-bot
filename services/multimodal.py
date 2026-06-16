@@ -16,6 +16,7 @@ from aiogram import Bot
 from aiogram.types import PhotoSize, Voice, Document
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from services.translations import tr
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ async def transcribe_voice(
     provider_base_url: str,
     provider_api_key: str,
     model: str = "whisper-1",
+    lang: str = "ru",
 ) -> str:
     """
     Скачивает голосовое сообщение и транскрибирует через Whisper API.
@@ -110,12 +112,12 @@ async def transcribe_voice(
             data = response.json()
             return data.get("text", "").strip()
 
-        return f"⚠️ Whisper ошибка {response.status_code}: {response.text[:200]}"
+        return tr(lang, "ai_error_whisper_status", status_code=response.status_code, msg=response.text[:200])
 
     except httpx.ConnectError:
-        return f"⚠️ Не удалось подключиться к Whisper API ({provider_base_url})"
+        return tr(lang, "ai_error_whisper_connection", url=provider_base_url)
     except Exception as e:
-        return f"⚠️ Ошибка транскрипции: {e}"
+        return tr(lang, "ai_error_transcription", error=e)
 
 
 async def read_document_content(bot: Bot, document: Document) -> tuple[str, str]:
@@ -183,6 +185,7 @@ async def send_vision_request(
     system_prompt: str,
     messages: list[dict],
     temperature: float = 0.7,
+    lang: str = "ru",
 ) -> str:
     """Отправляет vision-запрос к OpenAI-совместимому API (без стриминга)."""
     from services.ai_client import _retry_request
@@ -214,17 +217,17 @@ async def send_vision_request(
             error_msg = response.json().get("error", {}).get("message", response.text)
         except Exception:
             error_msg = response.text
-        return f"⚠️ Ошибка {response.status_code}: {error_msg[:300]}"
+        return tr(lang, "ai_error_status", status_code=response.status_code, error_msg=error_msg[:300])
 
     except httpx.TimeoutException:
         logger.error("Vision request timeout for %s", provider_base_url)
-        return "⚠️ Провайдер не ответил вовремя (timeout 180s)."
+        return tr(lang, "ai_error_timeout")
     except httpx.ConnectError:
-        logger.error("Vision request connection failed: %s", provider_base_url)
-        return f"⚠️ Не удалось подключиться к {provider_base_url}."
+        logger.error("Vision connection failed to %s", provider_base_url)
+        return tr(lang, "ai_error_connection", base_url=provider_base_url)
     except Exception as e:
-        logger.exception("Vision request unexpected error for %s", provider_base_url)
-        return f"⚠️ Неожиданная ошибка: {e}"
+        logger.exception("Vision request failed to %s", provider_base_url)
+        return tr(lang, "ai_error_unexpected", error=e)
 
 
 async def send_vision_request_stream(
@@ -234,6 +237,7 @@ async def send_vision_request_stream(
     system_prompt: str,
     messages: list[dict],
     temperature: float = 0.7,
+    lang: str = "ru",
 ):
     """
     Стриминг-версия vision-запроса.
@@ -281,7 +285,7 @@ async def send_vision_request_stream(
                             )
                             await asyncio.sleep(delay)
                             continue
-                        yield (f"⚠️ Ошибка {response.status_code}: {error_msg}", "")
+                        yield (tr(lang, "ai_error_status", status_code=response.status_code, error_msg=error_msg), "")
                         return
 
                     async for line in response.aiter_lines():
@@ -316,11 +320,11 @@ async def send_vision_request_stream(
 
     if last_error:
         if isinstance(last_error, httpx.TimeoutException):
-            yield ("⚠️ Провайдер не ответил вовремя (timeout 180s).", "")
+            yield (tr(lang, "ai_error_timeout"), "")
         elif isinstance(last_error, httpx.ConnectError):
-            yield (f"⚠️ Не удалось подключиться к {provider_base_url}.", "")
+            yield (tr(lang, "ai_error_connection", base_url=provider_base_url), "")
         else:
-            yield (f"⚠️ Неожиданная ошибка: {last_error}", "")
+            yield (tr(lang, "ai_error_unexpected", error=str(last_error)), "")
 
 
 # ──────────────────────────────────────
@@ -328,12 +332,11 @@ async def send_vision_request_stream(
 # ──────────────────────────────────────
 
 MODALITY_MAP = {
-    "photo": "vision",
-    "animation": "vision",
-    "video": "vision",
-    "video_note": "vision",
+    "photo": "photo",
+    "animation": "photo",
+    "video": "video",
+    "video_note": "video",
     "voice": "stt",
-    "document": "documents",
 }
 
 
@@ -365,10 +368,11 @@ async def resolve_modality_provider(
     if main_provider and main_provider.active_model:
         main_model = main_provider.active_model
         supports = {
-            "vision": main_model.supports_vision,
+            "photo": main_model.supports_vision,
+            "video": main_model.supports_vision,
             "stt": main_model.supports_stt,
             "tts": main_model.supports_tts,
-            "documents": main_model.supports_documents,
+            "web_search": main_model.supports_web_search,
         }
         if supports.get(modality, False):
             return main_model

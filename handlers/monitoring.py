@@ -13,7 +13,7 @@ router = Router()
 @router.message(Command("stat"))
 async def cmd_stat(message: Message, session: AsyncSession):
     if message.from_user.id != OWNER_ID:
-        await message.answer("⛔ Команда только для владельца.")
+        await message.answer(tr("ru", "owner_only_command"))
         return
 
     user_repo = UserRepository(session)
@@ -27,10 +27,10 @@ async def cmd_stat(message: Message, session: AsyncSession):
     avg_latency = stats["total_latency"] / max(stats["total_requests"], 1)
 
     text = (
-        f"📊 <b>Статистика за 24ч</b>\n\n"
-        f"👤 Активных пользователей: <b>{active_users}</b>\n"
-        f"📝 Всего запросов: <b>{stats['total_requests']}</b>\n"
-        f"❌ Ошибок: <b>{errors}</b>\n"
+        f"<b>Статистика за 24ч</b>\n\n"
+        f"Активных пользователей: <b>{active_users}</b>\n"
+        f"Всего запросов: <b>{stats['total_requests']}</b>\n"
+        f"Ошибок: <b>{errors}</b>\n"
         f"🔤 Токенов in: <b>{stats['total_tokens_in']:,}</b>\n"
         f"🔤 Токенов out: <b>{stats['total_tokens_out']:,}</b>\n"
         f"💰 Стоимость: <b>${cost_usd:.6f}</b>\n"

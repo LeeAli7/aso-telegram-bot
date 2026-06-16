@@ -57,7 +57,7 @@ Done.'''
 
         assert Path(tmpdir, "src/main.py").read_text() == 'print("hello")\n'
         assert "src/main.py" in files
-        assert "📄" in text
+        assert "src/main.py" in text
         assert "src/main.py" in text
 
     def test_creates_multiple_files(self, tmpdir):

@@ -6,6 +6,7 @@ from database.models import Provider, Message, Model
 from dataclasses import dataclass
 from typing import Optional, AsyncIterator
 from services.ai_logger import log_ai_request
+from services.translations import tr
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ class AIProvider:
     system_prompt: str = "You are a helpful AI assistant."
     temperature: float = 0.7
     context_length: int = 20
+    lang: str = "ru"
 
     def _build_messages(self, user_text: str, history: list = None) -> list[dict]:
         """Собирает messages для запроса."""
@@ -103,17 +105,17 @@ class AIProvider:
             except Exception:
                 error_msg = response.text
 
-            return f"⚠️ Ошибка {response.status_code}: {error_msg}"
+            return tr(self.lang, "ai_error_status", status_code=response.status_code, error_msg=error_msg)
 
         except httpx.TimeoutException:
             logger.error("Timeout connecting to %s", self.base_url)
-            return "⚠️ Провайдер не ответил вовремя (timeout 180s)."
+            return tr(self.lang, "ai_error_timeout")
         except httpx.ConnectError:
             logger.error("Connection failed to %s", self.base_url)
-            return f"⚠️ Не удалось подключиться к {self.base_url}. Проверь URL."
+            return tr(self.lang, "ai_error_connection", base_url=self.base_url)
         except Exception as e:
             logger.exception("Unexpected error calling %s", self.base_url)
-            return f"⚠️ Неожиданная ошибка: {str(e)}"
+            return tr(self.lang, "ai_error_unexpected", error=str(e))
 
     async def generate_response_stream(
         self, user_text: str, history: list = None
@@ -158,7 +160,7 @@ class AIProvider:
                                 )
                                 await asyncio.sleep(delay)
                                 continue  # retry outer loop
-                            yield (f"⚠️ Ошибка {response.status_code}: {error_msg}", "")
+                            yield (tr(self.lang, "ai_error_status", status_code=response.status_code, error_msg=error_msg), "")
                             return
 
                         # Streaming success — yield chunks
@@ -194,11 +196,11 @@ class AIProvider:
 
         if last_error:
             if isinstance(last_error, httpx.TimeoutException):
-                yield ("⚠️ Провайдер не ответил вовремя (timeout 180s).", "")
+                yield (tr(self.lang, "ai_error_timeout"), "")
             elif isinstance(last_error, httpx.ConnectError):
-                yield (f"⚠️ Не удалось подключиться к {self.base_url}. Проверь URL.", "")
+                yield (tr(self.lang, "ai_error_connection", base_url=self.base_url), "")
             else:
-                yield (f"⚠️ Ошибка подключения: {last_error}", "")
+                yield (tr(self.lang, "ai_error_connection_detail", error=str(last_error)), "")
 
 
 async def send_message(
@@ -207,6 +209,7 @@ async def send_message(
     user_text: str,
     user_id: int = 0,
     model: Model | None = None,
+    lang: str = "ru",
 ) -> str:
     """Отправляет запрос к провайдеру (без стриминга)."""
     import time
@@ -219,6 +222,7 @@ async def send_message(
         system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
+        lang=lang,
     )
 
     result = await ai_provider.generate_response(user_text, history)
@@ -241,6 +245,7 @@ async def send_message_stream(
     user_text: str,
     user_id: int = 0,
     model: Model | None = None,
+    lang: str = "ru",
 ) -> AsyncIterator[tuple[str, str]]:
     """Отправляет запрос к провайдеру со стримингом."""
 
@@ -254,6 +259,7 @@ async def send_message_stream(
         system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
+        lang=lang,
     )
 
     collected = []

@@ -13,6 +13,7 @@ from pathlib import Path
 from core.platform.factory import get_platform
 from config import WORKSPACES_DIR
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from services.translations import tr
 
 _PLATFORM = get_platform()
 _PLATFORM_NAME = _PLATFORM.name
@@ -277,7 +278,7 @@ def kill_pty(user_id: int):
         # Windows kill
         try:
             if session.process.poll() is None:
-                subprocess.run(["taskkill", "/F", "/PID", str(session.process.pid)],
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(session.process.pid)],
                                capture_output=True, timeout=5)
                 session.process.wait(timeout=3)
         except Exception:
@@ -349,7 +350,7 @@ async def _retry_edit(msg, text, parse_mode="HTML", reply_markup=None, max_retri
     return False
 
 
-async def stream_pty(message, user_id: int, label: str = "▶️"):
+async def stream_pty(message, user_id: int, label: str = "▶️", lang: str = "ru"):
     """
     Стримит вывод процесса в сообщение Telegram.
     Обновляет статус-мессадж в реальном времени с кнопкой ⏹ Остановить.
@@ -365,10 +366,10 @@ async def stream_pty(message, user_id: int, label: str = "▶️"):
                 from aiogram.exceptions import TelegramBadRequest
                 try:
                     await message.bot.edit_message_text(
-                        "⚠️ Ошибка при запуске процесса.", message.chat.id, session.status_msg_id
+                        tr(lang, "vibe_process_launch_error"), message.chat.id, session.status_msg_id
                     )
                 except TelegramBadRequest:
-                    await message.answer("⚠️ Ошибка при запуске процесса.")
+                    await message.answer(tr(lang, "vibe_process_launch_error"))
         except Exception:
             pass
         kill_pty(user_id)
@@ -377,7 +378,7 @@ async def stream_pty(message, user_id: int, label: str = "▶️"):
 async def _stream_pty_impl(message, user_id: int, label: str):
     session = _get_session(user_id)
     if not session:
-        await message.answer("⚠️ Нет активного процесса.")
+        await message.answer(tr(lang, "vibe_no_process"))
         return
 
     from handlers.chat import _escape_html
@@ -445,7 +446,7 @@ async def _stream_pty_impl(message, user_id: int, label: str):
                 display = display[:MAX_OUTPUT - 50] + "\n... (обрезано)"
 
             if poll == 0:
-                header = f"✅ Выполнено (код 0)"
+                header = f"Выполнено (код 0)"
             else:
                 header = f"❌ Завершено с ошибкой (код {poll})"
 

@@ -12,6 +12,7 @@ from database.models import Provider, ChatSession
 from states.session import SessionRename
 from keyboards.menus import sessions_list_inline, chat_menu
 from handlers.common import get_or_create_user
+from services.translations import tr
 from services.session_service import (
     get_or_create_active_session,
     set_active_session,
@@ -44,22 +45,22 @@ async def list_sessions(message: Message, session: AsyncSession):
         user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await message.answer("Сначала добавь провайдера в ☁️ Провайдеры.")
+            await message.answer(tr(user, "no_provider_sessions"))
             return
 
         user_sessions, total_pages = await get_user_sessions(session, user.id, provider.id, page=1)
         if not user_sessions:
-            await message.answer("У тебя пока нет сессий.", reply_markup=chat_menu(user.language))
+            await message.answer(tr(user, "no_sessions"), reply_markup=chat_menu(user.language))
             return
 
         await message.answer(
-            "<b>Твои сессии:</b>\nВыбери, чтобы переключиться:",
+            tr(user, "sessions_title"),
             parse_mode="HTML",
             reply_markup=sessions_list_inline(user_sessions, page=1, total_pages=total_pages)
         )
     except Exception as e:
         logger.exception("list_sessions error")
-        await message.answer(f"⚠️ Ошибка: {e}")
+        await message.answer(f"⚠️ {e}")
 
 
 @router.callback_query(F.data.startswith("session_select:"))
@@ -70,7 +71,7 @@ async def select_session(callback: CallbackQuery, session: AsyncSession):
         user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await callback.answer("Нет активного провайдера", show_alert=True)
+            await callback.answer(tr(user, "no_active_provider"), show_alert=True)
             return
 
         target = await set_active_session(session, user.id, provider.id, session_id)
@@ -95,23 +96,22 @@ async def select_session(callback: CallbackQuery, session: AsyncSession):
 
         try:
             await callback.message.edit_text(
-                f"✅ Переключено на: <b>{target.name}</b>\n<b>Твои сессии:</b>",
+                tr(user, "session_switched", name=target.name),
                 parse_mode="HTML",
                 reply_markup=sessions_list_inline(sessions, page=page, total_pages=total_pages)
             )
         except Exception:
-            # Если edit не сработал (сообщение старше 48ч) — шлём новое
             await callback.message.answer(
-                f"✅ Переключено на сессию: <b>{target.name}</b>",
+                f"<b>{target.name}</b>",
                 parse_mode="HTML"
             )
 
-        await callback.answer(f"Сессия: {target.name}")
+        await callback.answer(tr(user, "session_select_toast", name=target.name))
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
     except Exception as e:
         logger.exception("select_session error")
-        await callback.answer("⚠️ Ошибка", show_alert=True)
+        await callback.answer(tr(user, "error", error=""), show_alert=True)
 
 
 @router.callback_query(F.data == "session_new")
@@ -121,23 +121,22 @@ async def new_session_callback(callback: CallbackQuery, session: AsyncSession):
         user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await callback.answer("Нет активного провайдера", show_alert=True)
+            await callback.answer(tr(user, "no_active_provider"), show_alert=True)
             return
 
         new_s = await create_new_session(session, user.id, provider.id)
 
-        # Обновляем список
         sessions, total_pages = await get_user_sessions(session, user.id, provider.id, page=1)
 
         await callback.message.edit_text(
-            f"✅ Создана: <b>{new_s.name}</b>\n<b>Твои сессии:</b>",
+            tr(user, "session_created", name=new_s.name),
             parse_mode="HTML",
             reply_markup=sessions_list_inline(sessions, page=1, total_pages=total_pages)
         )
-        await callback.answer("Новая сессия создана")
+        await callback.answer(tr(user, "session_created_toast"))
     except Exception as e:
         logger.exception("new_session_callback error")
-        await callback.answer("⚠️ Ошибка", show_alert=True)
+        await callback.answer(tr(user, "error", error=""), show_alert=True)
 
 
 @router.callback_query(F.data.startswith("session_page:"))
@@ -148,19 +147,19 @@ async def session_page(callback: CallbackQuery, session: AsyncSession):
         user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await callback.answer("Нет активного провайдера", show_alert=True)
+            await callback.answer(tr(user, "no_active_provider"), show_alert=True)
             return
 
         user_sessions, total_pages = await get_user_sessions(session, user.id, provider.id, page=page)
         await callback.message.edit_text(
-            "<b>Твои сессии:</b>",
+            tr(user, "sessions_list_title"),
             parse_mode="HTML",
             reply_markup=sessions_list_inline(user_sessions, page=page, total_pages=total_pages)
         )
         await callback.answer()
     except Exception as e:
         logger.exception("session_page error")
-        await callback.answer("⚠️ Ошибка", show_alert=True)
+        await callback.answer(tr(user, "error", error=""), show_alert=True)
 
 
 @router.callback_query(F.data == "session_noop")
@@ -169,21 +168,20 @@ async def session_noop(callback: CallbackQuery):
 
 
 @router.callback_query(F.data == "session_back")
-async def session_back(callback: CallbackQuery):
+async def session_back(callback: CallbackQuery, session: AsyncSession):
     """Закрыть список сессий."""
+    try:
+        user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
+    except Exception:
+        user = callback.from_user
     try:
         await callback.message.delete()
     except Exception:
         try:
-            await callback.message.edit_text("Готово.")
+            await callback.message.edit_text(tr(user, "ready"))
         except Exception:
             pass
     await callback.answer()
-
-
-# ── /rename command ──
-
-
 
 
 @router.callback_query(F.data.startswith("session_rename:"))
@@ -195,28 +193,24 @@ async def rename_session_start(callback: CallbackQuery, session: AsyncSession, s
 
         chat_session = await session.get(ChatSession, session_id)
         if chat_session is None:
-            await callback.answer("Сессия не найдена", show_alert=True)
+            await callback.answer(tr(user, "session_not_found"), show_alert=True)
             return
         if chat_session.user_id != user.id:
-            await callback.answer("Это не твоя сессия", show_alert=True)
+            await callback.answer(tr(user, "session_not_yours"), show_alert=True)
             return
 
-        # Сохраняем предыдущий FSM стейт (например ChatMode.active),
-        # чтобы восстановить его после переименования
         previous_state = await state.get_state()
         await state.set_state(SessionRename.waiting_for_name)
         await state.update_data(rename_session_id=session_id, previous_state=previous_state)
 
         await callback.message.edit_text(
-            f"✏️ <b>Переименовать сессию</b>\n\n"
-            f"Текущее название: <b>{chat_session.name}</b>\n\n"
-            f"👇 <b>Просто напиши новое название</b>",
+            tr(user, "session_rename_title", name=chat_session.name),
             parse_mode="HTML"
         )
         await callback.answer()
     except Exception as e:
         logger.exception("rename_session_start error")
-        await callback.answer("⚠️ Ошибка", show_alert=True)
+        await callback.answer(tr(user, "error", error=""), show_alert=True)
 
 
 @router.message(SessionRename.waiting_for_name)
@@ -225,27 +219,27 @@ async def rename_session_finish(message: Message, session: AsyncSession, state: 
     try:
         data = await state.get_data()
         session_id = data.get("rename_session_id")
+        user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
         if not session_id:
-            await message.answer("⚠️ Что-то пошло не так. Попробуй еще раз.")
+            await message.answer(tr(user, "session_something_wrong"))
             await state.clear()
             return
 
         new_name = message.text.strip()
         if not new_name:
-            await message.answer("⚠️ Название не может быть пустым. Напиши название:")
+            await message.answer(tr(user, "session_empty_name"))
             return
 
-        user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
         result = await rename_session(session, session_id, user.id, new_name)
         if result:
             await message.answer(
-                f"✅ Сессия переименована: <b>{result.name}</b>",
+                tr(user, "session_renamed", name=result.name),
                 parse_mode="HTML"
             )
         else:
-            await message.answer("⚠️ Не удалось переименовать.")
+            await message.answer(tr(user, "session_rename_failed"))
 
-        # Восстанавливаем предыдущий FSM стейт (например ChatMode.active)
+        # Восстанавливаем предыдущий FSM стейт
         data = await state.get_data()
         previous_state = data.get("previous_state")
         if previous_state:
@@ -254,14 +248,17 @@ async def rename_session_finish(message: Message, session: AsyncSession, state: 
             await state.clear()
     except Exception as e:
         logger.exception("rename_session_finish error")
-        await message.answer(f"⚠️ Ошибка: {e}")
-        # При ошибке тоже пытаемся восстановить стейт, если был
+        try:
+            await message.answer(f"⚠️ {e}")
+        except Exception:
+            pass
         data = await state.get_data()
         previous_state = data.get("previous_state")
         if previous_state:
             await state.set_state(previous_state)
         else:
             await state.clear()
+
 
 @router.callback_query(F.data.startswith("session_delete:"))
 async def delete_session_callback(callback: CallbackQuery, session: AsyncSession):
@@ -271,15 +268,15 @@ async def delete_session_callback(callback: CallbackQuery, session: AsyncSession
         user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await callback.answer("Нет активного провайдера", show_alert=True)
+            await callback.answer(tr(user, "no_active_provider"), show_alert=True)
             return
 
         chat_session = await session.get(ChatSession, session_id)
         if chat_session is None:
-            await callback.answer("Сессия не найдена", show_alert=True)
+            await callback.answer(tr(user, "session_not_found"), show_alert=True)
             return
         if chat_session.user_id != user.id:
-            await callback.answer("Это не твоя сессия", show_alert=True)
+            await callback.answer(tr(user, "session_not_yours"), show_alert=True)
             return
 
         name = chat_session.name
@@ -288,48 +285,45 @@ async def delete_session_callback(callback: CallbackQuery, session: AsyncSession
         sessions, total_pages = await get_user_sessions(session, user.id, provider.id, page=1)
         if sessions:
             await callback.message.edit_text(
-                f"🗑 Удалена: <b>{name}</b>\n<b>Твои сессии:</b>",
+                tr(user, "session_deleted", name=name),
                 parse_mode="HTML",
                 reply_markup=sessions_list_inline(sessions, page=1, total_pages=total_pages)
             )
         else:
-            await callback.message.edit_text("🗑 Сессия удалена.")
-        await callback.answer("Сессия удалена")
+            await callback.message.edit_text(tr(user, "session_deleted_empty"))
+        await callback.answer(tr(user, "session_deleted_toast"))
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
     except Exception as e:
         logger.exception("delete_session_callback error")
-        await callback.answer("\u26a0\ufe0f Ошибка", show_alert=True)
+        await callback.answer(tr(user, "error", error=""), show_alert=True)
 
 
 @router.message(Command("rename"))
 async def cmd_rename(message: Message, session: AsyncSession):
-    """Переименовать текущую сессию.
-    Использование: /rename Новое название"""
+    """Переименовать текущую сессию."""
     try:
+        user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+
         name = message.text.replace("/rename", "", 1).strip()
         if not name:
-            await message.answer(
-                "⚠️ Используй: <code>/rename Новое название</code>",
-                parse_mode="HTML"
-            )
+            await message.answer(tr(user, "cmd_rename_usage"), parse_mode="HTML")
             return
 
-        user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
         provider = await get_active_provider(session, user.id)
         if not provider:
-            await message.answer("Сначала добавь провайдера.")
+            await message.answer(tr(user, "no_active_provider"))
             return
 
         chat_session = await get_or_create_active_session(session, user.id, provider.id)
         result = await rename_session(session, chat_session.id, user.id, name)
         if result:
             await message.answer(
-                f"✅ Сессия переименована: <b>{result.name}</b>",
+                tr(user, "session_renamed", name=result.name),
                 parse_mode="HTML"
             )
         else:
-            await message.answer("⚠️ Не удалось переименовать.")
+            await message.answer(tr(user, "session_rename_failed"))
     except Exception as e:
         logger.exception("cmd_rename error")
-        await message.answer(f"⚠️ Ошибка: {e}")
+        await message.answer(f"⚠️ {e}")

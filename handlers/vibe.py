@@ -122,15 +122,15 @@ async def save_history(session: AsyncSession, vibe_session: VibeSession, history
     await session.commit()
 
 
-def build_system_prompt(project: Project) -> str:
-    tree = get_project_tree(project.path)
+def build_system_prompt(project: Project, lang: str = "ru") -> str:
+    tree = get_project_tree(project.path, lang=lang)
     files = read_project_files(project.path)
-    all_files = list_all_files(project.path)
+    all_files = list_all_files(project.path, lang=lang)
     return VIBE_SYSTEM_PROMPT.format(
         project_name=project.name,
-        project_description=project.description or "не указано",
+        project_description=project.description or tr(lang, "vibe_unspecified"),
         project_tree=tree,
-        project_files=files if files else "(файлов пока нет)",
+        project_files=files if files else tr(lang, "vibe_no_files_yet"),
         all_files=all_files,
     )
 
@@ -155,7 +155,7 @@ async def vibe_main(message: Message, session: AsyncSession, state: FSMContext):
 # Создание проекта (FSM)
 # ──────────────────────────────────────
 
-@router.message(F.text.in_({"➕ Новый проект", "➕ New project"}))
+@router.message(F.text.in_({"Новый проект", "New project"}))
 async def vibe_new_project(message: Message, state: FSMContext, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     await state.set_state(CreateProjectFSM.name)
@@ -291,7 +291,7 @@ async def vibe_back_to_project_cb(callback: CallbackQuery, session: AsyncSession
         await callback.answer(tr(user, "vibe_project_not_found"), show_alert=True)
         return
 
-    tree = get_project_tree(project.path)
+    tree = get_project_tree(project.path, lang=user.language)
     desc = project.description or "—"
     await callback.message.edit_text(
         tr(user, "vibe_project_tree", name=project.name, desc=desc, tree=tree),
@@ -311,7 +311,7 @@ async def vibe_open_project(callback: CallbackQuery, session: AsyncSession):
         await callback.answer(tr(user, "vibe_project_not_found"), show_alert=True)
         return
 
-    tree = get_project_tree(project.path)
+    tree = get_project_tree(project.path, lang=user.language)
     desc = project.description or "—"
 
     await callback.message.edit_text(
@@ -428,7 +428,7 @@ async def vibe_show_tree(message: Message, session: AsyncSession):
         await message.answer(tr(user, "vibe_project_not_found"), reply_markup=vibe_menu(lang=user.language))
         return
 
-    tree = get_project_tree(project.path)
+    tree = get_project_tree(project.path, lang=user.language)
     await message.answer(
         f"<b>{project.name}</b>\n\n<pre>{tree}</pre>",
         parse_mode="HTML",
@@ -531,6 +531,7 @@ async def vibe_files_list_cb(callback: CallbackQuery, session: AsyncSession):
 @router.callback_query(F.data.startswith("vfb:"))
 async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
     """Единый обработчик для всех действий с файлами (ID-based callback)."""
+    user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
     filename, action = _resolve_vfb_callback(callback)
     if not filename:
         await callback.answer(tr(user, "vibe_file_not_found_msg"), show_alert=True)
@@ -549,9 +550,9 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
             return
         size = file_path.stat().st_size
         await callback.message.edit_text(
-            f"<b>{filename}</b> ({size} байт)\n\nВыбери действие:",
+            tr(user, "vibe_file_actions", filename=filename, size=size),
             parse_mode="HTML",
-            reply_markup=file_actions_inline(filename)
+            reply_markup=file_actions_inline(filename, lang=user.language)
         )
         await callback.answer()
 
@@ -586,7 +587,7 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
         await callback.message.edit_text(
             tr(user, "vibe_delete_file_confirm", filename=filename),
             parse_mode="HTML",
-            reply_markup=confirm_delete_file_inline(filename)
+            reply_markup=confirm_delete_file_inline(filename, lang=user.language)
         )
         await callback.answer()
 
@@ -606,7 +607,7 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
         cmd = _cmd_for_file(filename, str(file_path))
         if PTY_AVAILABLE:
             await _launch_pty(callback.message, callback.from_user.id, callback.message.chat.id,
-                              cmd, project.path, desc=filename)
+                              cmd, project.path, desc=filename, user=user)
         else:
             executor = CommandExecutor()
             result = await executor.run_list(cmd, cwd=project.path)
@@ -644,7 +645,7 @@ async def vibe_delete_current_prompt(message: Message, session: AsyncSession):
 
     await message.answer(
         tr(user, "vibe_delete_project_confirm"),
-        reply_markup=confirm_delete_project_inline(vibe.project_id)
+        reply_markup=confirm_delete_project_inline(vibe.project_id, lang=user.language)
     )
 
 
@@ -705,9 +706,10 @@ async def _send_project_zip(message: Message, project: Project):
 @router.callback_query(F.data.startswith("vibe_delete:"))
 async def vibe_delete_prompt_cb(callback: CallbackQuery, session: AsyncSession):
     project_id = int(callback.data.split(":")[1])
+    user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
     await callback.message.edit_text(
         tr(user, "vibe_delete_project_confirm_short"),
-        reply_markup=confirm_delete_project_inline(project_id)
+        reply_markup=confirm_delete_project_inline(project_id, lang=user.language)
     )
     await callback.answer()
 
@@ -745,7 +747,7 @@ async def vibe_confirm_delete_cb(callback: CallbackQuery, session: AsyncSession,
     projects = result.scalars().all()
     if projects:
         await callback.message.answer(
-            f"Твои проекты ({len(projects)}):",
+            tr(user, "vibe_projects_count", count=len(projects)),
             reply_markup=projects_list_inline(projects, lang=user.language)
         )
     else:
@@ -775,7 +777,7 @@ def _cmd_for_file(filename: str, file_path: str) -> list[str]:
 
 
 async def _launch_pty(message: Message, user_id: int, chat_id: int,
-                       cmd: list[str], cwd: str, label: str = "▶️", desc: str = "") -> bool:
+                       cmd: list[str], cwd: str, label: str = "▶️", desc: str = "", user=None) -> bool:
     """Запускает процесс (PTY на Unix, subprocess на Windows). Возвращает True если запущен."""
     try:
         start_pty(user_id, chat_id, cmd, cwd, label=desc or label)
@@ -787,9 +789,9 @@ async def _launch_pty(message: Message, user_id: int, chat_id: int,
         return False
 
     if desc:
-        await message.answer(f"{label} <b>{desc}</b>", parse_mode="HTML")
+        await message.answer(tr(user, "vibe_launched", label=label, desc=desc), parse_mode="HTML")
         await asyncio.sleep(0.3)
-    asyncio.create_task(stream_pty(message, user_id, label))
+    asyncio.create_task(stream_pty(message, user_id, label, lang=user.language or "ru"))
     return True
 
 
@@ -815,7 +817,7 @@ async def vibe_run_prompt(message: Message, session: AsyncSession, state: FSMCon
     for fpath in sorted(root.rglob("*.sh")):
         py_files.append(str(fpath.relative_to(root)))
 
-    await message.answer(tr(user, "vibe_choose_file"), reply_markup=vibe_run_inline(py_files))
+    await message.answer(tr(user, "vibe_choose_file"), reply_markup=vibe_run_inline(py_files, lang=user.language))
 
 
 # ── ⏹ Остановить ──
@@ -834,10 +836,11 @@ async def vibe_stop_process_cb(callback: CallbackQuery, session: AsyncSession):
 
 
 @router.message(F.text == "/stop")
-async def cmd_stop(message: Message, state: FSMContext):
+async def cmd_stop(message: Message, state: FSMContext, session: AsyncSession):
     user_id = message.from_user.id
-    session = get_pty_session(user_id)
-    if session and not session.finished:
+    user = await get_or_create_user(session, user_id, message.from_user.username)
+    pty_session = get_pty_session(user_id)
+    if pty_session and not pty_session.finished:
         kill_pty(user_id)
         await message.answer(tr(user, "vibe_process_stopped"))
     else:
@@ -848,28 +851,37 @@ async def cmd_stop(message: Message, state: FSMContext):
 async def cmd_ps(message: Message, session: AsyncSession | None, state: FSMContext):
     """Показать все запущенные процессы."""
     from services.vibe import _pty_sessions, list_active_pty
+    # Determine user language
+    lang = "ru"
+    if session:
+        try:
+            from handlers.common import get_or_create_user
+            u = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+            lang = u.language or "ru"
+        except Exception:
+            pass
     active = list_active_pty()
     if not active:
         # Проверим устаревшие
         stale = [s for s in _pty_sessions.values() if s.finished]
         if stale:
             code = stale[0].exit_code
-            await message.answer(tr(user, "vibe_last_process_exit", code=code))
+            await message.answer(tr(lang, "vibe_last_process_exit", code=code))
         else:
-            await message.answer(tr(user, "vibe_no_active_processes"))
+            await message.answer(tr(lang, "vibe_no_active_processes"))
         return
 
     now = asyncio.get_event_loop().time()
-    lines = ["⚡ <b>Активные процессы:</b>"]
+    lines = [tr(lang, "vibe_active_processes_title")]
     for s in active:
         elapsed = int(now - s.start_time) if s.start_time else "?"
         cmd_str = s.label or " ".join(s.process.args) if s.process and s.process.args else "?"
         if len(cmd_str) > 60:
             cmd_str = cmd_str[:57] + "..."
-        mode = "⌨ интеракт" if s.interactive else "▶ запущен"
-        lines.append(f"• PID {s.process.pid} — {mode} ({elapsed}с)\n  <code>{cmd_str}</code>")
+        running_label = tr(lang, "vibe_interactive_mode_label") if s.interactive else tr(lang, "vibe_process_running_label")
+        lines.append(f"• PID {s.process.pid} — {running_label} ({elapsed}с)\n  <code>{cmd_str}</code>")
 
-    lines.append(f"\n<code>/stop</code> или кнопка ⏹ для остановки")
+    lines.append(f"\n{tr(lang, 'vibe_stop_hint')}")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -893,9 +905,7 @@ async def vibe_terminal_button(message: Message, session: AsyncSession, state: F
     await state.set_state(TerminalMode.active)
     await state.update_data(terminal_project_path=project.path)
     await message.answer(
-        f"<b>Терминал</b> — папка <code>{Path(project.path).name}</code>\n\n"
-        f"Вводи команды. Для интерактивных программ (python, nano, калькуляторы) "
-        f"бот войдёт в интерактивный режим — твои сообщения пойдут в stdin процесса.",
+        tr(user, "vibe_terminal_instructions", dir=Path(project.path).name),
         parse_mode="HTML",
         reply_markup=terminal_menu(lang=user.language)
     )
@@ -917,9 +927,7 @@ async def vibe_terminal_start_cb(callback: CallbackQuery, session: AsyncSession,
     await state.set_state(TerminalMode.active)
     await state.update_data(terminal_project_path=project.path)
     await callback.message.answer(
-        f"<b>Терминал</b> — папка <code>{Path(project.path).name}</code>\n\n"
-        f"Вводи команды. Для интерактивных программ (python, nano, калькуляторы) "
-        f"бот войдёт в интерактивный режим — твои сообщения пойдут в stdin процесса.",
+        tr(user, "vibe_terminal_instructions", dir=Path(project.path).name),
         parse_mode="HTML",
         reply_markup=terminal_menu(lang=user.language)
     )
@@ -937,10 +945,11 @@ async def show_active_processes(message: Message, state: FSMContext):
 async def terminal_show_tree(message: Message, session: AsyncSession, state: FSMContext):
     data = await state.get_data()
     project_path = data.get("terminal_project_path")
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     if not project_path:
         await message.answer(tr(user, "vibe_no_active_project"))
         return
-    tree = get_project_tree(project_path)
+    tree = get_project_tree(project_path, lang=user.language)
     await message.answer(f"<pre>{tree}</pre>", parse_mode="HTML")
 
 
@@ -971,6 +980,7 @@ async def terminal_execute(message: Message, session: AsyncSession, state: FSMCo
         write_pty(message.from_user.id, cmd_text + "\n")
         return
 
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     # Определяем, интерактивная ли программа
@@ -984,21 +994,20 @@ async def terminal_execute(message: Message, session: AsyncSession, state: FSMCo
     if first_word in interactive_progs:
         launched = await _launch_pty(
             message, message.from_user.id, message.chat.id,
-            cmd, project_path, label="💻", desc=cmd_text
+            cmd, project_path, label="💻", desc=cmd_text, user=user
         )
         if launched:
                 await state.set_state(InteractiveSession.active)
                 await state.update_data(interactive_project_path=project_path)
                 await message.answer(
-                    "<b>Интерактивный режим</b> — все сообщения идут в stdin процесса.\n"
-                    "Кнопки внизу: Enter, Ctrl+C, Остановить, Выйти.",
+                    tr(user, "vibe_interactive_mode_intro"),
                     parse_mode="HTML",
                     reply_markup=interactive_menu(lang=user.language)
                 )
     else:
         await _launch_pty(
             message, message.from_user.id, message.chat.id,
-            cmd, project_path, label="💻", desc=cmd_text
+            cmd, project_path, label="💻", desc=cmd_text, user=user
         )
 
 
@@ -1099,7 +1108,7 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
     history = load_history(vibe)
 
     # Строим системный промпт с текущим деревом файлов
-    system_prompt = build_system_prompt(project)
+    system_prompt = build_system_prompt(project, lang=user.language)
 
     # Собираем messages для AI
     ai_messages = [{"role": "system", "content": system_prompt}]
@@ -1119,6 +1128,7 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
             system_prompt="",
             messages=ai_messages,
             temperature=provider.active_model.temperature if provider.active_model else 0.7,
+            lang=user.language or "ru",
         ):
             yield chunk
 
@@ -1130,7 +1140,7 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         return
 
     # Парсим ответ — записываем файлы в папку проекта
-    parsed_text, created_files = parse_ai_response(raw_reply, project.path)
+    parsed_text, created_files = parse_ai_response(raw_reply, project.path, lang=user.language or "ru")
 
     # Обновляем историю
     history.append({"role": "user", "content": message.text})
@@ -1139,7 +1149,7 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
 
     # Если создали файлы — показываем дерево
     if created_files:
-        tree = get_project_tree(project.path)
+        tree = get_project_tree(project.path, lang=user.language)
         parsed_text += "\n\n" + tr(user, "vibe_current_tree") + f"\n<pre>{tree}</pre>"
 
     # stream_and_display уже отправил первый чанк. Отправляем остаток с задержкой.
@@ -1272,7 +1282,7 @@ async def vibe_upload_zip(message: Message, session: AsyncSession, state: FSMCon
     project = Project(
         user_id=user.id,
         name=project_name,
-        description=f"Импортировано из {file_name}",
+        description=tr(user, "vibe_imported_from", name=file_name),
         path=str(project_path),
     )
     session.add(project)
@@ -1290,7 +1300,7 @@ async def vibe_upload_zip(message: Message, session: AsyncSession, state: FSMCon
     await session.commit()
     await state.set_state(VibeMode.coding)
 
-    tree = get_project_tree(str(project_path))
+    tree = get_project_tree(str(project_path), lang=user.language)
     await message.answer(
         tr(user, "vibe_import_success", name=project_name, count=len(extracted), tree=tree),
         parse_mode="HTML",

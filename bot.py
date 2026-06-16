@@ -1,5 +1,12 @@
 import asyncio
 import logging
+import sys
+import os
+
+# Подхватываем site-packages из .venv (обходим лаунчер uv)
+_venv_sp = os.path.join(os.path.dirname(__file__), ".venv", "Lib", "site-packages")
+if os.path.isdir(_venv_sp) and _venv_sp not in sys.path:
+    sys.path.insert(0, _venv_sp)
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -26,8 +33,38 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+MUTEX_NAME = "Global\\z-isxod-bot-mutex-8768499080"
+_BOT_MUTEX_HANDLE = None
+
+
+def _try_acquire_mutex() -> bool:
+    """Windows: именованный мьютекс — если дубль есть, выходим."""
+    global _BOT_MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        err = ctypes.GetLastError()
+        if mutex and err == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(mutex)
+            logger.warning("Duplicate bot detected (mutex exists), shutting down")
+            return False
+        _BOT_MUTEX_HANDLE = mutex
+        logger.info("Mutex acquired (handle=%d, error=%d)", mutex, err)
+        return True
+    except Exception as e:
+        logger.warning("Mutex check failed: %s, continuing", e)
+        return True
+
 
 async def main():
+    # Мьютекс — если дубликат, выходим сразу
+    if not _try_acquire_mutex():
+        logger.warning("Another bot instance is running, shutting down")
+        return
+
     ensure_workspaces_dir()
     init_crypto(get_encryption_key())
 

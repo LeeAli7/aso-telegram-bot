@@ -23,8 +23,12 @@ router = Router()
 # ──────────────────────────────────────────────
 
 @router.callback_query(F.data == "providers_back")
-async def providers_back_cb(callback: CallbackQuery):
+async def providers_back_cb(callback: CallbackQuery, session: AsyncSession):
+    user_result = await session.execute(select(User).where(User.telegram_id == callback.from_user.id))
+    user = user_result.scalar_one_or_none()
+    lang = _get_user_lang(user)
     await callback.message.delete()
+    await callback.message.answer(tr(lang, "providers_title"), reply_markup=providers_menu(lang))
     await callback.answer()
 
 
@@ -46,7 +50,7 @@ async def providers_main(message: Message, state: FSMContext, session: AsyncSess
 # Добавление провайдера (FSM)
 # ──────────────────────────────────────────────
 
-@router.message(F.text.in_({"➕ Добавить провайдера", "➕ Add provider"}))
+@router.message(F.text.in_({"Добавить провайдера", "Add provider"}))
 async def add_provider_start(message: Message, state: FSMContext, session: AsyncSession):
     await state.set_state(AddProviderFSM.name)
     result = await session.execute(select(User).where(User.telegram_id == message.from_user.id))
@@ -87,6 +91,8 @@ async def add_provider_key(message: Message, state: FSMContext, session: AsyncSe
     if len(key) < 6:
         await message.answer(tr(lang, "providers_err_key_short"))
         return
+    # Сохраняем API-ключ в FSM
+    await state.update_data(api_key=key)
     data = await state.get_data()
     await state.clear()
 
@@ -108,12 +114,19 @@ async def add_provider_key(message: Message, state: FSMContext, session: AsyncSe
     session.add(provider)
     await session.commit()
 
+    # Редирект на управление провайдером
+    lang = _get_user_lang(user)
+    text = (
+        f"<b>{provider.name}</b>\n"
+        + tr(lang, "providers_detail").format(
+            status=tr(lang, "providers_status_active") if is_active else tr(lang, "providers_status_inactive")
+        )
+    )
+    text += f"\nURL: <code>{provider.base_url}</code>"
     await message.answer(
-        tr(lang, "providers_added").format(
-            name=data["name"],
-            active_hint=tr(lang, "providers_first_active") if is_active else ""
-        ),
-        reply_markup=main_menu(_get_user_lang(user))
+        text,
+        reply_markup=provider_actions_inline(provider.id, lang=lang),
+        parse_mode="HTML",
     )
 
 

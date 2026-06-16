@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 from services.vibe.files import delete_file
+from services.translations import tr
 
 FILE_BLOCK_PATTERN = re.compile(
     r'```([^\n`]+)\n([\s\S]*?)```',
@@ -26,7 +27,7 @@ def looks_like_path(lang_hint: str) -> bool:
     )
 
 
-def parse_ai_response(response: str, project_path: str) -> tuple[str, list[str]]:
+def parse_ai_response(response: str, project_path: str = "", lang: str = "ru") -> tuple[str, list[str]]:
     """
     Парсит ответ AI.
     Возвращает (текст_для_пользователя, список_созданных_файлов).
@@ -54,7 +55,7 @@ def parse_ai_response(response: str, project_path: str) -> tuple[str, list[str]]
                     created_files.append(f"[удалён] {file_to_delete}")
                     text_parts.append(f"🗑 <code>{file_to_delete}</code> — удалён")
                 else:
-                    text_parts.append(f"⚠️ Не удалось удалить <code>{file_to_delete}</code>: файл не найден")
+                    text_parts.append(tr(lang, "vibe_delete_file_not_found", file=file_to_delete))
             else:
                 text_parts.append(f"```{lang_hint}\n{code}```")
             last_end = end
@@ -63,16 +64,16 @@ def parse_ai_response(response: str, project_path: str) -> tuple[str, list[str]]
         if looks_like_path(lang_hint):
             file_path = (root / lang_hint.lstrip('/')).resolve()
             if not str(file_path).startswith(str(root)):
-                text_parts.append(f"⚠️ <code>{lang_hint}</code> — путь вне проекта, сохранение запрещено")
+                text_parts.append(tr(lang, "vibe_path_outside_project", path=lang_hint))
                 last_end = end
                 continue
             file_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 file_path.write_text(code, encoding='utf-8')
                 created_files.append(lang_hint)
-                text_parts.append(f"📄 <code>{lang_hint}</code> — сохранён")
+                text_parts.append(f"<code>{lang_hint}</code> — сохранён")
             except Exception as e:
-                text_parts.append(f"⚠️ Не удалось сохранить <code>{lang_hint}</code>: {e}")
+                text_parts.append(tr(lang, "vibe_save_error", path=lang_hint, error=e))
         else:
             text_parts.append(f"```{lang_hint}\n{code}```")
 

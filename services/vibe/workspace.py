@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from config import WORKSPACES_DIR
 from services.security.workspace_manager import WorkspaceManager
+from services.translations import tr
 
 
 def get_user_workspace(user_id: int) -> Path:
@@ -18,10 +19,10 @@ def create_project_dir(user_id: int, project_name: str) -> Path:
     return WorkspaceManager.project_dir(user_id, project_name)
 
 
-def get_project_tree(project_path: str, max_depth: int = 4) -> str:
+def get_project_tree(project_path: str, max_depth: int = 4, lang: str = "ru") -> str:
     root = Path(project_path).resolve()
     if not root.exists():
-        return "(пустой проект)"
+        return tr(lang, "empty_project")
     lines = []
     def _walk(path: Path, prefix: str = "", depth: int = 0):
         if depth > max_depth:
@@ -76,10 +77,10 @@ def read_project_files(project_path: str, max_chars: int = 16000) -> str:
     return "\n".join(collected)
 
 
-def list_all_files(project_path: str) -> str:
+def list_all_files(project_path: str, lang: str = "ru") -> str:
     root = Path(project_path)
     if not root.exists():
-        return "(пусто)"
+        return tr(lang, "vibe_empty_output")
     files = []
     for fpath in sorted(root.rglob("*")):
         if not fpath.is_file():
@@ -89,5 +90,5 @@ def list_all_files(project_path: str) -> str:
             continue
         files.append(str(fpath.relative_to(root)))
     if not files:
-        return "(пусто — нет файлов)"
+        return tr(lang, "vibe_no_files_yet")
     return "\n".join(f"  • {f}" for f in files)

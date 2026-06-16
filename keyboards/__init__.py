@@ -10,7 +10,11 @@ from .menus import (
     edit_back_menu,
     multimodal_menu,
     multimodal_modality_inline,
+    multimodal_models_inline,
     models_list_inline,
     model_actions_inline,
     model_capabilities_inline,
+    mm_provider_actions,
+    mm_model_actions,
+    language_menu,
 )

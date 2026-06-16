@@ -64,6 +64,24 @@ async def init_db():
             except Exception:
                 pass
 
+        # Миграция: supports_web_search в models
+        try:
+            await conn.execute(text("ALTER TABLE models ADD COLUMN supports_web_search BOOLEAN DEFAULT 0"))
+        except Exception:
+            pass
+
+        # Миграция: modality_providers — vision→photo
+        try:
+            await conn.execute(text("UPDATE modality_providers SET modality='photo' WHERE modality='vision'"))
+        except Exception:
+            pass
+
+        # Миграция: modality_providers — documents→video
+        try:
+            await conn.execute(text("UPDATE modality_providers SET modality='video' WHERE modality='documents'"))
+        except Exception:
+            pass
+
 
 async def dispose_db():
     await engine.dispose()

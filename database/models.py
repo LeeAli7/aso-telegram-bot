@@ -115,6 +115,7 @@ class Model(Base):
     supports_stt: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_tts: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_documents: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_web_search: Mapped[bool] = mapped_column(Boolean, default=False)
 
     user: Mapped["User"] = relationship(back_populates="models")
     provider: Mapped["Provider"] = relationship(

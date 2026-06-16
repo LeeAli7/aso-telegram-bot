@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+from services.translations import tr
 from core.platform.factory import get_platform
 
 logger = logging.getLogger(__name__)
@@ -81,28 +82,28 @@ def _get_base_cmd(cmdline: str) -> str:
     return shlex.split(cmdline)[0].lower()
 
 
-def _validate_command(cmdline: str) -> str:
+def _validate_command(cmdline: str, lang: str = "ru") -> str:
     """Проверяет команду по white/black листу."""
     parts = shlex.split(cmdline)
     if not parts:
-        raise SecurityError("Пустая команда")
+        raise SecurityError(tr(lang, "security_empty_command"))
     base = parts[0].lower()
 
     # Сначала проверяем чёрный список
     if base in BLACK_LIST:
-        raise SecurityError(f"Команда '{base}' запрещена (чёрный список)")
+        raise SecurityError(tr(lang, "security_blacklisted", base=base))
 
     # Потом белый список
     if base not in WHITE_LIST:
-        raise SecurityError(f"Команда '{base}' не входит в белый список")
+        raise SecurityError(tr(lang, "security_not_whitelisted", base=base))
 
     # Запрещаем пайпы и цепочки
     for token in parts:
         if any(c in token for c in ("|", ";", "&", "`", "$")):
-            raise SecurityError(f"Запрещённый символ в: '{token}'")
+            raise SecurityError(tr(lang, "security_forbidden_symbol", token=token))
     for part in parts:
         if ">(" in part or "<(" in part or "`" in part or "$(" in part:
-            raise SecurityError("Substitition operators запрещены")
+            raise SecurityError(tr(lang, "security_substitution_forbidden"))
 
     return base
 
@@ -114,10 +115,12 @@ class CommandExecutor:
         self,
         timeout: float = DEFAULT_TIMEOUT,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        lang: str = "ru",
     ):
         self._platform = _PLATFORM
         self.timeout = timeout
         self.max_output_chars = max_output_chars
+        self.lang = lang
 
     async def run(
         self,
@@ -125,7 +128,7 @@ class CommandExecutor:
         cwd: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> CommandResult:
-        base = _validate_command(cmdline)
+        base = _validate_command(cmdline, lang=self.lang)
         parts = shlex.split(cmdline, posix=False)
         return await self.run_list(parts, cwd=cwd, timeout=timeout)
 
@@ -134,18 +137,20 @@ class CommandExecutor:
         parts: list[str],
         cwd: Optional[str] = None,
         timeout: Optional[float] = None,
+        lang: str | None = None,
     ) -> CommandResult:
         """Run pre-split command (bypasses shlex parsing)."""
+        _lang = lang or self.lang
         if not parts:
-            raise SecurityError("Пустая команда")
+            raise SecurityError(tr(_lang, "security_empty_command"))
         base = parts[0].lower()
         if base in BLACK_LIST:
-            raise SecurityError(f"Команда '{base}' запрещена (чёрный список)")
+            raise SecurityError(tr(_lang, "security_blacklisted", base=base))
         if base not in WHITE_LIST:
-            raise SecurityError(f"Команда '{base}' не входит в белый список")
+            raise SecurityError(tr(_lang, "security_not_whitelisted", base=base))
         for token in parts:
             if any(c in token for c in ("|", ";", "&", "`", "$")):
-                raise SecurityError(f"Запрещённый символ в: '{token}'")
+                raise SecurityError(tr(_lang, "security_forbidden_symbol", token=token))
         effective_timeout = timeout or self.timeout
 
         loop = asyncio.get_event_loop()
