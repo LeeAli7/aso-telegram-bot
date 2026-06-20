@@ -25,7 +25,7 @@ from sqlalchemy import select, delete as sql_delete
 
 from database.models import User, Provider, Project, VibeSession
 from handlers.common import get_or_create_user, is_reasoning_enabled
-from handlers.chat import get_active_provider, markdown_to_html, split_text, stream_and_display, async_send_chunks
+from handlers.chat import get_active_provider, markdown_to_html, split_text, stream_and_display, async_send_chunks, _strip_tables
 from keyboards.menus import (
     main_menu, vibe_menu, vibe_coding_menu, back_menu,
     projects_list_inline, project_actions_inline,
@@ -57,6 +57,24 @@ VIBE_SYSTEM_PROMPT = """Ты — опытный программист и арх
 По умолчанию используй ТОЛЬКО aiogram 3.x (в проекте уже установлен aiogram 3.29.0).
 Библиотека python-telegram-bot (любой версии 20.x) НЕСОВМЕСТИМА с Python 3.13 — проекты с ней НЕ ЗАПУСТЯТСЯ.
 ЕСЛИ пользователь ЯВНО попросит использовать другую библиотеку — выполни его просьбу и предупреди о возможных проблемах с совместимостью.
+
+📝 ФОРМАТИРОВАНИЕ ОТВЕТОВ — используй Markdown-разметку:
+- **жирный** для заголовков и акцентов
+- `код` для имён файлов, команд, путей
+- ```код блоки``` для многострочного кода
+- > цитаты для важных замечаний
+- | Таблицы | через | Markdown | для структурированных данных
+  |---------|--------|----------|
+  | ячейка  | ячейка | ячейка   |
+- --- для разделителей
+|- *курсив* для выделения
+|
+|⚠️ ФОРМУЛЫ И ИНДЕКСЫ:
+|- НЕ ИСПОЛЬЗУЙ LaTeX ($, $$) — они НЕ поддерживаются
+|- НЕ ИСПОЛЬЗУЙ символы | для формул, дробей или мат. выражений
+|- Пиши индексы Юникодом: H₂SO₄, T₁/₂, k₂/k₁
+|- Пиши степени: ^14C или superscript-текст
+|- Обычные формулы простым текстом: A_total(t), k_2/k_1
 
 ПРАВИЛА вывода файлов:
 1. Чтобы СОЗДАТЬ или ИЗМЕНИТЬ файл, используй блок кода с ПУТЁМ К ФАЙЛУ:
@@ -1202,12 +1220,17 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         tree = get_project_tree(project.path, lang=user.language)
         parsed_text += "\n\n" + tr(user, "vibe_current_tree") + f"\n<pre>{tree}</pre>"
 
-    # stream_and_display уже отправил первый чанк. Отправляем остаток с задержкой.
-    html_reply = markdown_to_html(parsed_text)
-    first_chunk = html_reply[:4000]
-    remaining = html_reply[len(first_chunk):]
-    if remaining:
-        await async_send_chunks(message, remaining, delay=0.4, parse_mode="HTML", reply_markup=vibe_coding_menu(user.language))
+    # stream_and_display уже отправил ответ через sendRichMessage.
+    # Отправляем остаток только если RichMessage не отработал
+    # (stream_and_display вернул None в качестве final_msg).
+    # Для обычных ответов ничего не делаем — RichMessage уже на месте.
+    if created_files:
+        html_reply = markdown_to_html(parsed_text)
+        safe_html = _strip_tables(html_reply)
+        first_chunk = safe_html[:4000]
+        remaining = safe_html[len(first_chunk):]
+        if remaining:
+            await async_send_chunks(message, remaining, delay=0.4, parse_mode="HTML", reply_markup=vibe_coding_menu(user.language))
 
     # Если созданы файлы — показываем inline-кнопки для быстрого скачивания
     if created_files:

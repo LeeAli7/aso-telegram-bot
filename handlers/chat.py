@@ -5,6 +5,7 @@ from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 import asyncio
+import logging
 import time
 import re
 
@@ -30,6 +31,7 @@ mention_detector = GroupMentionDetector()
 # Флаги отмены генерации — Redis-backed с fallback на память
 from services.redis_backed import RedisCancelFlags
 _cancel_flags = RedisCancelFlags()
+_log = logging.getLogger(__name__)
 
 # Плейсхолдеры для защиты блоков при конвертации
 _PLACEHOLDER_PATTERNS = [
@@ -87,8 +89,7 @@ _LATEX_UNICODE = [
     (r'\\eta', 'η'), (r'\\theta', 'θ'), (r'\\vartheta', 'ϑ'),
     (r'\\iota', 'ι'), (r'\\kappa', 'κ'), (r'\\lambda', 'λ'),
     (r'\\mu', 'μ'), (r'\\nu', 'ν'), (r'\\xi', 'ξ'), (r'\\pi', 'π'),
-    (r'\\varpi', 'ϖ'), (r'\
-ho', 'ρ'), (r'\\varrho', 'ϱ'),
+    (r'\\varpi', 'ϖ'), (r'\\rho', 'ρ'), (r'\\varrho', 'ϱ'),
     (r'\\sigma', 'σ'), (r'\\varsigma', 'ς'), (r'\\tau', 'τ'),
     (r'\\upsilon', 'υ'), (r'\\phi', 'φ'), (r'\\varphi', 'φ'),
     (r'\\chi', 'χ'), (r'\\psi', 'ψ'), (r'\\omega', 'ω'),
@@ -110,8 +111,7 @@ ho', 'ρ'), (r'\\varrho', 'ϱ'),
     # Стрелки
     (r'\\uparrow', '↑'), (r'\\downarrow', '↓'), (r'\\mapsto', '↦'),
     # Разное
-    (r'\\langle', '⟨'), (r'\
-angle', '⟩'), (r'\\|', '∥'),
+    (r'\\langle', '⟨'), (r'\\rangle', '⟩'), (r'\\|', '|'),
     (r'\\ell', 'ℓ'), (r'\\hbar', 'ℏ'),
     (r'\\Re', 'ℜ'), (r'\\Im', 'ℑ'), (r'\\wp', '℘'),
     (r'\\colon', ':'),
@@ -154,12 +154,14 @@ def _render_math(text: str) -> str:
         return inner
     result = re.sub(r'\\text\s*\{(.+?)\}', _untext, result)
 
-    # 4. \frac{num}{den} → (num)/(den)
+    # 4. \\frac{num}{den} → num/den (без скобок для простых выражений)
     def _frac_replace(m):
         num = m.group(1)
         den = m.group(2)
+        if len(num) <= 3 and len(den) <= 3 and '(' not in num and '(' not in den:
+            return f'{num}/{den}'
         return f'({num})/({den})'
-    result = re.sub(r'\\frac\s*\{(.+?)\}\s*\{(.+?)\}', _frac_replace, result)
+    result = re.sub(r'\\frac\s*\{([^}]*)\}\s*\{([^}]*)\}', _frac_replace, result)
 
     # 5. \sqrt{...} → √(...)
     def _sqrt_replace(m):
@@ -233,7 +235,27 @@ def _render_math(text: str) -> str:
     # 12. Убираем пустые фигурные скобки {}
     result = result.replace('{}', '')
 
-    # 12. Экранируем HTML-сущности (на случай < > & внутри формулы)
+    # 12. Конвертируем _цифры → юникод-индексы (CO_3 → CO₃)
+    _SUB = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
+    _SUP = str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹')
+    # _{} (braced) first: C_{12}H_{22}O_{11}
+    result = re.sub(r'_\{(\d+)\}', lambda m: m.group(1).translate(_SUB), result)
+    # _digits (non-greedy): CO_3 → CO₃, CO_32- → CO₃²⁻
+    result = re.sub(r'_(\d+?)', lambda m: m.group(1).translate(_SUB), result)
+    # 13. Конвертируем ^цифры → юникод-верхние индексы (Ca^{2+} → Ca²⁺)
+    # ^{...} first (handles ^{3+}, ^{2-} etc.)
+    result = re.sub(r'\^\{([^}]*)\}', lambda m: 
+        m.group(1).translate(_SUP).replace('+', '⁺').replace('-', '⁻'), result)
+    # ^digits
+    result = re.sub(r'\^(\d+)', lambda m: m.group(1).translate(_SUP), result)
+    # Заряды
+    result = re.sub(r'\^([+-])', lambda m: {'+':'⁺','-':'⁻'}[m.group(1)], result)
+    result = re.sub(r'(?<=[₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹])\+', '⁺', result)
+    result = re.sub(r'(?<=[₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹])-', '⁻', result)
+    result = re.sub(r'(?<=[A-Za-z])\+(?=\s|$|\))', '⁺', result)
+    result = re.sub(r'(?<=[A-Za-z])-(?=\s|$|\))', '⁻', result)
+    result = re.sub(r'(\d+)([+-])(?=\s|$|\))', lambda m: m.group(1).translate(_SUP) + {'+':'⁺','-':'⁻'}[m.group(2)], result)
+    # 14. Экранируем HTML-сущности (на случай < > & внутри формулы)
     return _escape_html(result)
 
 
@@ -285,21 +307,55 @@ def markdown_to_html(text: str) -> str:
     text = re.sub(r'^#{1,6}\s+(.+)$', r'<b>\1</b>', text, flags=re.MULTILINE)
     # Строки-разделители --- → удалить
     text = re.sub(r'^---+$', '', text, flags=re.MULTILINE)
-    # Таблицы → убрать строки с |
-    text = re.sub(r'^\|.+\|$', '', text, flags=re.MULTILINE)
-    # Схлопнуть 2+ пустых строк → 1, убрать ведущие/концевые
+    # Markdown-таблицы → HTML (<table bordered>, Bot API 10.1+)
+    text = _convert_markdown_tables(text)
+    # Схлопнуть 2+ пустых строк → 1
     text = re.sub(r'\n{2,}', '\n\n', text)
     text = text.strip()
 
+    # ── Шаг 5.5: чистка мусорных | в формулах ──
+    # AI генерирует |_|, |3|, )|, |( и т.д. как мусор в формулах
+    # (например CO|_|3| вместо CO₃ или CO_3)
+    # Защищаем | возле HTML-угловых скобок (внутри тегов <td>, <tr> и т.д.)
+    text = text.replace('|_|', '_')          # CO|_|3 → CO_3
+    text = re.sub(r'\|(\d+)\|', r'\1', text)  # |3| → 3
+    text = re.sub(r'\)\|', ')', text)         # )| → )
+    text = re.sub(r'\|\(', '(', text)         # |( → (
+    text = re.sub(r'\(\|', '(', text)         # (| → (
+    text = re.sub(r'\|\)', ')', text)         # |) → )
+    text = re.sub(r'\|{2,}', '', text)        # ||| → ''
+    # | рядом с не-буквами (цифры, _, скобки) → удаляем
+    # НО не трогаем | рядом с <> (HTML-теги) и не трогаем | между буквами (|x|)
+    text = re.sub(r'\|(?=[^a-zA-Z\s<>|])', '', text)   # | перед не-буквой, не-пробелом, не <>
+    text = re.sub(r'(?<=[^a-zA-Z\s<>|])\|', '', text)  # | после не-буквы, не-пробела, не <>
+    # | перед HTML-тегами — только если это одиночная | (не часть |x|)
 
-    # --- Step 6: final LaTeX cleanup on remaining text ---
+    # Конвертируем LaTeX-стиль _цифры → юникод-индексы (CO_3 → CO₃)
+    _SUB = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
+    _SUP = str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹')
+    text = re.sub(r'_(\d+)', lambda m: m.group(1).translate(_SUB), text)
+    # Конвертируем ^цифры → юникод-верхние индексы (Ca^{2+} → Ca²⁺)
+    text = re.sub(r'\^(\d+)', lambda m: m.group(1).translate(_SUP), text)
+    # Остатки ^{...} → вытаскиваем цифры (Ca^{2+} → Ca²⁺)
+    text = re.sub(r'\^\{(\d+)\}', lambda m: m.group(1).translate(_SUP), text)
+    text = re.sub(r'_\{(\d+)\}', lambda m: m.group(1).translate(_SUB), text)
+    # Заряды ионов: 2- → ²⁻, 3+ → ³⁺, ^+ → ⁺, ^- → ⁻
+    text = re.sub(r'\^([+-])', lambda m: {'+':'⁺','-':'⁻'}[m.group(1)], text)
+    text = re.sub(r'(?<=[₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹])\+', '⁺', text)
+    text = re.sub(r'(?<=[₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹])-', '⁻', text)
+    text = re.sub(r'(?<=[A-Za-z])\+(?=\s|$|\))', '⁺', text)
+    text = re.sub(r'(?<=[A-Za-z])-(?=\s|$|\))', '⁻', text)
+    text = re.sub(r'(\d+)([+-])(?=\s|$|\))', lambda m: m.group(1).translate(_SUP) + {'+':'⁺','-':'⁻'}[m.group(2)], text)
+
+    # ── Шаг 6: финальная зачистка LaTeX ──
     text = re.sub(r'\\([a-zA-Z]+)', r'\1', text)
     text = text.replace('{}', '')
     text = re.sub(r'  +', ' ', text)
     text = re.sub(r'\n ', '\n', text)
-    text = re.sub(r"\\,", "", text)                    # \, thin space -> empty
-    text = re.sub(r"\\;", "", text)                    # \; thick space -> empty
-    text = re.sub(r"\\ ", " ", text)                  # \<space> -> space
+    text = re.sub(r"\\\,", "", text)
+    text = re.sub(r"\\\;", "", text)
+    text = re.sub(r"\\ ", " ", text)
+    text = text.replace('\u2225', '|')                 # ∥ (parallel) -> |
 
     # Plain-text LaTeX-like words -> Unicode
     text = re.sub(r"\brightarrow\b", "→", text)
@@ -310,6 +366,105 @@ def markdown_to_html(text: str) -> str:
     text = re.sub(r"\blongrightarrow\b", "→", text)
     text = re.sub(r"\blongleftarrow\b", "←", text)
     return text
+
+
+def _strip_tables(html: str) -> str:
+    """Удаляет <table>...</table> из HTML (не поддерживается в sendMessage)."""
+    return re.sub(r'<table[^>]*>.*?</table>', '', html, flags=re.DOTALL)
+
+
+def _convert_markdown_tables(text: str) -> str:
+    """Конвертирует Markdown-таблицы в HTML-теги <table bordered> (Bot API 10.1+).
+    Таблица конвертируется ТОЛЬКО если есть separator-строка (--- между колонками).
+    Это предотвращает ложное срабатывание на математические формулы с |.
+    
+    ВАЖНО: split('|') НЕ ИСПОЛЬЗУЕТСЯ для данных — вместо этого умный разбор:
+    | считается разделителем колонок ТОЛЬКО если вокруг него пробелы.
+    | внутри формул (|x|, |ψ⟩, |A ∩ B|) НЕ имеют пробелов вокруг → не режут колонки.
+    """
+    lines = text.split('\n')
+    result = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith('|') and stripped.endswith('|'):
+            table_lines = [line]
+            i += 1
+            while i < len(lines) and lines[i].strip().startswith('|') and lines[i].strip().endswith('|'):
+                table_lines.append(lines[i])
+                i += 1
+            if len(table_lines) >= 2:
+                # Требуем separator-строку: все колонки содержат только - : и пробелы
+                has_separator = False
+                col_count = 0
+                for tline in table_lines:
+                    raw = tline.strip().strip('|')
+                    # Для separator-строки используем простой split (в ней нет формул с |)
+                    cells = raw.split('|')
+                    if all(set(c.strip()) <= set('- :') for c in cells):
+                        has_separator = True
+                        col_count = len(cells)
+                        break
+
+                if has_separator:
+                    data_rows = []
+                    for tline in table_lines:
+                        raw = tline.strip().strip('|')
+                        # Для separator-строки используем простой split (в ней нет формул с |)
+                        if all(set(c.strip()) <= set('- :') for c in raw.split('|')):
+                            continue  # separator row
+                        # Для данных — умный разбор (формулы с | внутри ячеек)
+                        cells = _split_table_row(raw)
+                        row_cells = ''.join(f'<td>{_escape_html(c.strip())}</td>' for c in cells)
+                        data_rows.append(f'<tr>{row_cells}</tr>')
+                    if data_rows:
+                        result.append(f'<table bordered>{"".join(data_rows)}</table>')
+                    continue
+        result.append(line)
+        i += 1
+    return '\n'.join(result)
+
+
+def _split_table_row(raw: str) -> list[str]:
+    """Умный разбор строки таблицы на ячейки.
+    
+    | считается разделителем колонок, ТОЛЬКО если вокруг него пробелы.
+    | внутри формул (|x|, |ψ⟩, |A ∩ B|) не имеют пробелов → не режут ячейки.
+    
+    Примеры:
+      ' |x| | модуль x '        → ['|x|', 'модуль x']
+      ' test | y = |x| + 1 '    → ['test', 'y = |x| + 1']
+      'A | B | C'               → ['A', 'B', 'C']
+    """
+    pipe_positions = [i for i, ch in enumerate(raw) if ch == '|']
+    # | — разделитель если вокруг пробелы или границы строки
+    separators = []
+    for pos in pipe_positions:
+        prev_ch = raw[pos - 1] if pos > 0 else ' '
+        next_ch = raw[pos + 1] if pos < len(raw) - 1 else ' '
+        if (prev_ch == ' ' and next_ch == ' ') or \
+           (prev_ch == ' ' and next_ch == '') or \
+           (prev_ch == '' and next_ch == ' '):
+            separators.append(pos)
+
+    cells = []
+    start = 0
+    for sep_pos in separators:
+        cells.append(raw[start:sep_pos].strip())
+        start = sep_pos + 1
+    cells.append(raw[start:].strip())
+    # Чистим непарные | в ячейках (t_max| → t_max, |x| остаётся)
+    for i in range(len(cells)):
+        c = cells[i]
+        pipes = c.count('|')
+        if pipes % 2 == 1:  # нечётное количество → одна | лишняя
+            if c.endswith('|') and not c.startswith('|'):
+                c = c[:-1].strip()  # удаляем висящую | в конце
+            elif c.startswith('|') and not c.endswith('|'):
+                c = c[1:].strip()  # удаляем висящую | в начале
+        cells[i] = c
+    return cells
 
 
 async def get_active_provider(session: AsyncSession, user_id: int) -> Provider | None:
@@ -491,29 +646,157 @@ async def stream_and_display(
     lang: str = "ru",
 ) -> tuple[str, Message | None]:
     """
-    Принимает async-генератор (content, reasoning), показывает live-обновления.
-    Если show_reasoning=True и есть «мысли» — отправляет их отдельным сообщением.
-    Возвращает (полный_текст, status_msg) — status_msg это отредактированное
-    статус-сообщение с первым чанком ответа.
+    Принимает async-генератор (content, reasoning), стримит через sendMessageDraft.
+    В приватных чатах: sendMessageDraft (плавно, без "изменено") + sendRichMessage (финал).
+    В группах: старый метод через editMessageText.
+    Если show_reasoning=True и есть «мысли» — показывает их в стриме.
+    Возвращает (полный_текст, финальное_сообщение).
     """
+    from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
+    from aiogram.types.input_rich_message import InputRichMessage
+    import time as _time
+
+    bot = message.bot
+    chat_id = message.chat.id
+    is_private = message.chat.type == 'private'
+
+    # Для групп/каналов — старый fallback
+    if not is_private:
+        return await _stream_legacy(message, stream_gen, show_reasoning, lang)
+
+    # Уникальный draft_id для sendMessageDraft
+    draft_id = int(_time.monotonic() * 10000) % (2**31 - 1)
+    if draft_id == 0:
+        draft_id = 1
+
+    full_text = ""
+    full_thoughts = ""
+    reasoning_done = False
+    last_update = _time.monotonic()
+    last_typing = _time.monotonic()
+    UPDATE_INTERVAL = 0.3
+    TYPING_INTERVAL = 4.0
+
+    # Отправляем начальный черновик (пустой текст = "Thinking...")
+    try:
+        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text="")
+    except Exception:
+        pass
+
+    try:
+        async for content_chunk, reasoning_chunk in stream_gen:
+            if await _cancel_flags.check_and_clear(message.from_user.id):
+                return full_text, None
+
+            # Periodic typing indicator (чтобы пользователь видел, что бот работает)
+            now_t = _time.monotonic()
+            if now_t - last_typing >= TYPING_INTERVAL:
+                try:
+                    await bot.send_chat_action(chat_id, "typing")
+                except Exception:
+                    pass
+                last_typing = now_t
+
+            # Phase 1: reasoning
+            if reasoning_chunk and not content_chunk and not reasoning_done:
+                full_thoughts += reasoning_chunk
+                if show_reasoning:
+                    now = _time.monotonic()
+                    if now - last_update < UPDATE_INTERVAL:
+                        continue
+                    display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
+                    try:
+                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display[:4000], parse_mode="HTML")
+                    except Exception:
+                        pass
+                    last_update = now
+                continue
+
+            # Phase 2: first content — финализируем размышления в draft, стримим контент
+            if not reasoning_done:
+                reasoning_done = True
+                if show_reasoning and full_thoughts.strip():
+                    display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
+                    try:
+                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display[:4000], parse_mode="HTML")
+                    except Exception:
+                        pass
+                else:
+                    # Очищаем draft для контента
+                    try:
+                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text="")
+                    except Exception:
+                        pass
+
+            # Phase 3: content streaming
+            full_text += content_chunk or ''
+            now = _time.monotonic()
+            if now - last_update < UPDATE_INTERVAL:
+                continue
+            display = _escape_html(full_text.strip())[:4000]
+            try:
+                await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display, parse_mode="HTML")
+            except Exception:
+                pass
+            last_update = now
+
+    except Exception as e:
+        return tr(lang, "error", error=e), None
+
+    main_text = full_text.strip()
+    if not main_text:
+        if show_reasoning and full_thoughts.strip():
+            display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
+            return display, None
+        return tr(lang, "empty_response"), None
+
+    # Логируем сырой ответ AI для отладки
+    _log.info(f"AI raw reply (first 200): {main_text[:200]}")
+
+    # ФИНАЛ: отправляем Rich Message с полным форматированием
+    html_reply = markdown_to_html(main_text)
+    try:
+        final_msg = await bot.send_rich_message(
+            chat_id=chat_id,
+            rich_message=InputRichMessage(html=html_reply),
+        )
+        _log.info(f"sendRichMessage OK for user {message.from_user.id}, len={len(html_reply)}")
+    except Exception as exc:
+        _log.warning(f"sendRichMessage FAILED for user {message.from_user.id}: {exc}. Fallback to sendMessage")
+        # Fallback на обычный sendMessage — убираем таблицы (не поддерживаются)
+        safe_html = _strip_tables(html_reply)
+        try:
+            first_chunk = _truncate_html_safe(safe_html, 4000)
+            final_msg = await message.answer(first_chunk, parse_mode="HTML")
+            remaining = safe_html[len(first_chunk):]
+            if remaining:
+                final_msg = await async_send_chunks(message, remaining, delay=0.4, parse_mode="HTML")
+        except Exception:
+            final_msg = None
+
+    return main_text, final_msg
+
+
+async def _stream_legacy(
+    message: Message,
+    stream_gen,
+    show_reasoning: bool = True,
+    lang: str = "ru",
+) -> tuple[str, Message | None]:
+    """Старый метод стриминга через editMessageText (для групп/каналов)."""
     from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
 
     status_msg = await message.answer(tr(lang, "thinking"), parse_mode="HTML")
-
-    # Start thinking animation in background
-    cancel_anim = asyncio.Event()
-    anim_task = asyncio.ensure_future(_thinking_animation(status_msg, cancel_anim, lang=lang))
 
     full_text = ""
     full_thoughts = ""
     last_update = time.monotonic()
     UPDATE_INTERVAL = 0.5
-    _CURSOR_FRAMES = ["\u258c", "\u258c\u200b", "\u258b", "\u258a", "\u2589", "\u258a", "\u258b"]
-    _cursor_idx = 0
+    reasoning_done = False
+    response_msg = None
     last_text = None
 
     async def _safe_edit(msg, text, **kwargs):
-        """edit_text с защитой от retry-after и дублирующегося текста."""
         nonlocal last_text
         if text == last_text:
             return
@@ -528,38 +811,26 @@ async def stream_and_display(
                 return
 
     try:
-        reasoning_done = False
-        response_msg = None
-
         async for content_chunk, reasoning_chunk in stream_gen:
             if await _cancel_flags.check_and_clear(message.from_user.id):
-                cancel_anim.set()
                 await _safe_edit(status_msg, tr(lang, "stopped"), parse_mode="HTML")
                 return full_text, status_msg
 
-            # Phase 1: reasoning - stream LIVE in status_msg (cancel animation)
             if reasoning_chunk and not content_chunk and not reasoning_done:
                 full_thoughts += reasoning_chunk
                 if not show_reasoning:
                     continue
-                # Live streaming of thoughts
                 now = time.monotonic()
                 if now - last_update < UPDATE_INTERVAL:
                     continue
-                cancel_anim.set()  # stop animation, show thoughts
                 t = _escape_html(full_thoughts.strip())[:3700]
-                cursor = _CURSOR_FRAMES[_cursor_idx % len(_CURSOR_FRAMES)]
-                _cursor_idx += 1
-                display = tr(lang, "thinking_processing") + "\n<blockquote>" + t + "</blockquote> " + cursor
+                display = tr(lang, "thinking_processing") + "\n<blockquote>" + t + "</blockquote>"
                 await _safe_edit(status_msg, display[:4000], parse_mode="HTML")
                 last_update = now
                 continue
 
-            # Phase 2: first content - finalize reasoning, start content streaming
             if not reasoning_done:
                 reasoning_done = True
-                cancel_anim.set()
-                # Finalize thoughts in status_msg (ONE last edit, same format)
                 if show_reasoning and full_thoughts.strip():
                     t = _escape_html(full_thoughts.strip())[:3800]
                     await _safe_edit(status_msg,
@@ -567,54 +838,38 @@ async def stream_and_display(
                         parse_mode="HTML")
                 else:
                     await _safe_edit(status_msg, tr(lang, "done"), parse_mode="HTML")
-                # New message for content
                 response_msg = await message.answer("\u258c", parse_mode="HTML")
 
-            # Phase 3: stream content in response_msg (no header = clean)
             full_text += content_chunk or ''
-
             now = time.monotonic()
             if now - last_update < UPDATE_INTERVAL:
                 continue
-
             if response_msg:
                 display = _escape_html(full_text.strip())[:4000]
-                cursor = _CURSOR_FRAMES[_cursor_idx % len(_CURSOR_FRAMES)]
-                _cursor_idx += 1
-                await _safe_edit(response_msg, display + " " + cursor, parse_mode="HTML")
-                if _cursor_idx % 6 == 0:
-                    try:
-                        await status_msg.bot.send_chat_action(status_msg.chat.id, "typing")
-                    except:
-                        pass
+                await _safe_edit(response_msg, display, parse_mode="HTML")
             last_update = now
 
     except Exception as e:
-        cancel_anim.set()
         await _safe_edit(status_msg, tr(lang, "error", error=e), parse_mode="HTML")
         return tr(lang, "error", error=e), None
 
     main_text = full_text.strip()
-
     if not main_text:
-        cancel_anim.set()
         if show_reasoning and full_thoughts.strip():
             t = _escape_html(full_thoughts.strip())[:3800]
             display = tr(lang, "thinking_thoughts") + "\n<blockquote>" + t + "</blockquote>"
             await _safe_edit(status_msg, display, parse_mode="HTML")
             return display, status_msg
-        else:
-            await _safe_edit(status_msg, tr(lang, "empty_response"), parse_mode="HTML")
-            return tr(lang, "empty_response"), None
+        await _safe_edit(status_msg, tr(lang, "empty_response"), parse_mode="HTML")
+        return tr(lang, "empty_response"), None
 
     if response_msg:
         html_reply = markdown_to_html(main_text)
-        first_chunk = _truncate_html_safe(html_reply, 4000)
+        first_chunk = _truncate_html_safe(_strip_tables(html_reply), 4000)
         try:
             await response_msg.edit_text(first_chunk, parse_mode="HTML")
         except:
             pass
-
     return main_text, response_msg or status_msg
 
 
@@ -633,15 +888,21 @@ async def stream_and_send(
     if reply.startswith("⚠️"):
         return reply, None
 
-    html_reply = markdown_to_html(reply)
-    first_chunk = html_reply[:4000]
-    remaining = html_reply[len(first_chunk):]
+    # При использовании sendRichMessage весь ответ уже отправлен.
+    # Если status_msg (final_msg) есть — это финальное Rich Message.
+    # Если нет — значит была ошибка или пустой ответ.
+    if status_msg:
+        return reply, status_msg
 
+    # Fallback: отправляем остаток чанками (для legacy-режима или ошибок)
+    html_reply = markdown_to_html(reply)
+    safe_html = _strip_tables(html_reply)
+    first_chunk = safe_html[:4000]
+    remaining = safe_html[len(first_chunk):]
     if remaining:
         last_msg = await async_send_chunks(message, remaining, delay=0.4, parse_mode="HTML")
     else:
-        # Короткий ответ — весь в status_msg, он и есть сообщение бота
-        last_msg = status_msg
+        last_msg = await message.answer(first_chunk, parse_mode="HTML")
     return reply, last_msg
 
 

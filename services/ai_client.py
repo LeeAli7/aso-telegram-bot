@@ -123,6 +123,7 @@ class AIProvider:
         """
         Стриминг-версия: генерирует ответ по частям с retry на этапе подключения.
         Возвращает кортежи (content_chunk, reasoning_chunk).
+        Таймаут на каждый чанк — 30 секунд (если провайдер заткнулся, не виснем).
         """
         messages = self._build_messages(user_text, history)
         headers = {
@@ -136,6 +137,8 @@ class AIProvider:
             "stream": True,
         }
         url = f"{self.base_url.rstrip('/')}/chat/completions"
+
+        CHUNK_TIMEOUT = 30.0  # секунд без единого байта от провайдера
 
         # Retry connection setup only (not mid-stream)
         last_error = None
@@ -163,8 +166,23 @@ class AIProvider:
                             yield (tr(self.lang, "ai_error_status", status_code=response.status_code, error_msg=error_msg), "")
                             return
 
-                        # Streaming success — yield chunks
-                        async for line in response.aiter_lines():
+                        # Streaming success — yield chunks with per-line timeout
+                        lines_iter = response.aiter_lines().__aiter__()
+                        while True:
+                            try:
+                                line = await asyncio.wait_for(
+                                    lines_iter.__anext__(),
+                                    timeout=CHUNK_TIMEOUT,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "Stream timed out (no data for %.0fs) from %s — yielding partial result",
+                                    CHUNK_TIMEOUT, self.base_url,
+                                )
+                                return  # exit cleanly with what we have
+                            except StopAsyncIteration:
+                                return  # stream ended normally
+
                             if not line or not line.startswith("data: "):
                                 continue
                             data_str = line[6:]
@@ -180,7 +198,6 @@ class AIProvider:
                                     yield (content, reasoning)
                             except (json.JSONDecodeError, KeyError, IndexError):
                                 continue
-                        return  # success — exit retry loop
 
             except (httpx.TimeoutException, httpx.ConnectError) as e:
                 last_error = e
@@ -219,7 +236,15 @@ async def send_message(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
         model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
-        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
+        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.\n\n"
+        "📌 FORMATTING RULES:\n"
+        "- For chemical formulas and math: use PLAIN TEXT with Unicode subscripts/superscripts (e.g. H₂SO₄, T₁/₂ = 10 years, ^14C, k₂/k₁)\n"
+        "- For simple formulas: write inline like 'A_total(t)' or 'k_2/k_1'\n"
+        "- NEVER use LaTeX $$ or $ delimiters — they are NOT supported\n"
+        "- NEVER use Markdown tables (| symbols) for formulas, fractions, or math expressions\n"
+        "- For data tables: use valid Markdown tables WITH separator line (|---|---|)\n"
+        "- Bold: **text**, Italic: *text*, Code: `code`\n"
+        "- DO NOT wrap individual symbols in | characters\n",
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
         lang=lang,
@@ -256,7 +281,15 @@ async def send_message_stream(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
         model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
-        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.",
+        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.\n\n"
+        "📌 FORMATTING RULES:\n"
+        "- For chemical formulas and math: use PLAIN TEXT with Unicode subscripts/superscripts (e.g. H₂SO₄, T₁/₂ = 10 years, ^14C, k₂/k₁)\n"
+        "- For simple formulas: write inline like 'A_total(t)' or 'k_2/k_1'\n"
+        "- NEVER use LaTeX $$ or $ delimiters — they are NOT supported\n"
+        "- NEVER use Markdown tables (| symbols) for formulas, fractions, or math expressions\n"
+        "- For data tables: use valid Markdown tables WITH separator line (|---|---|)\n"
+        "- Bold: **text**, Italic: *text*, Code: `code`\n"
+        "- DO NOT wrap individual symbols in | characters\n",
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
         lang=lang,
