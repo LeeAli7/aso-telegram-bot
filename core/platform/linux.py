@@ -13,7 +13,10 @@ class LinuxPlatform(BasePlatform):
         return [self.get_shell(), "-c", cmd]
 
     def get_python_cmd(self) -> str:
-        return "python3"
+        # Используем sys.executable (текущий .venv python) вместо "python3" из PATH,
+        # чтобы гарантировать запуск из того же окружения
+        import sys
+        return sys.executable or "python3"
 
     def open_file(self, path: str) -> None:
         import subprocess

@@ -357,7 +357,7 @@ async def stream_pty(message, user_id: int, label: str = "▶️", lang: str = "
     Завершается когда процесс умер или остановлен.
     """
     try:
-        await _stream_pty_impl(message, user_id, label)
+        await _stream_pty_impl(message, user_id, label, lang)
     except Exception:
         logger.exception("stream_pty crashed for user %d", user_id)
         try:
@@ -375,23 +375,23 @@ async def stream_pty(message, user_id: int, label: str = "▶️", lang: str = "
         kill_pty(user_id)
 
 
-async def _stream_pty_impl(message, user_id: int, label: str):
+async def _stream_pty_impl(message, user_id: int, label: str, lang: str = "ru"):
     session = _get_session(user_id)
     if not session:
         await message.answer(tr(lang, "vibe_no_process"))
         return
 
-    from handlers.chat import _escape_html
+    import html as _html
     from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
 
     stop_kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="⏹ Остановить", callback_data="vibe_stop_process")],
+            [InlineKeyboardButton(text="⏹ " + tr(lang, "vibe_stop"), callback_data="vibe_stop_process")],
         ]
     )
 
     status_msg = await message.answer(
-        f"{label} <i>Запускаю...</i>", parse_mode="HTML",
+        f"{label} <i>{tr(lang, 'vibe_running_label')}</i>", parse_mode="HTML",
         reply_markup=stop_kb,
     )
     session.status_msg_id = status_msg.message_id
@@ -404,6 +404,10 @@ async def _stream_pty_impl(message, user_id: int, label: str):
     MAX_OUTPUT = 3800
     last_text = ""
     timeout_warned = False
+
+    def _esc(text: str) -> str:
+        """Экранирует HTML + ограничивает длину."""
+        return _html.escape(text)[:MAX_OUTPUT]
 
     while True:
         data = await read_pty(user_id)
@@ -441,14 +445,14 @@ async def _stream_pty_impl(message, user_id: int, label: str):
             pids.pop(str(user_id), None)
             _write_pid_file(pids)
 
-            display = session.output_buf.strip() or "(нет вывода)"
+            display = _esc(session.output_buf.strip() or tr(lang, "vibe_empty_output"))
             if len(display) > MAX_OUTPUT:
-                display = display[:MAX_OUTPUT - 50] + "\n... (обрезано)"
+                display = display[:MAX_OUTPUT - 50] + "\n..."
 
             if poll == 0:
-                header = f"Выполнено (код 0)"
+                header = tr(lang, "vibe_process_done", code=poll)
             else:
-                header = f"❌ Завершено с ошибкой (код {poll})"
+                header = tr(lang, "vibe_process_error", code=poll)
 
             await _retry_edit(status_msg, f"{header}\n<pre>{display}</pre>")
             return
@@ -461,8 +465,8 @@ async def _stream_pty_impl(message, user_id: int, label: str):
             if idle > TIMEOUT_INTERVAL and not timeout_warned:
                 try:
                     await status_msg.edit_text(
-                        f"{label}\n<i>Процесс выполняется более {int(elapsed)} сек без вывода.</i>\n"
-                        "Нажми ⏹ Остановить чтобы прервать.",
+                        f"{label}\n<i>{tr(lang, 'vibe_timeout_warning', secs=int(elapsed))}</i>\n"
+                        f"{tr(lang, 'vibe_stop_hint_short')}",
                         parse_mode="HTML", reply_markup=stop_kb,
                     )
                     timeout_warned = True
@@ -471,14 +475,14 @@ async def _stream_pty_impl(message, user_id: int, label: str):
             elif idle > HEARTBEAT_INTERVAL and not timeout_warned:
                 try:
                     await status_msg.edit_text(
-                        f"{label} <i>Выполняется... ({int(elapsed)} сек)</i>",
+                        f"{label} <i>{tr(lang, 'vibe_running_heartbeat', secs=int(elapsed))}</i>",
                         parse_mode="HTML", reply_markup=stop_kb,
                     )
                 except Exception:
                     pass
 
         if now - last_update >= UPDATE_INTERVAL and session.output_buf:
-            display = session.output_buf
+            display = _esc(session.output_buf)
             if len(display) > MAX_OUTPUT:
                 display = "..." + display[-(MAX_OUTPUT - 50):]
             if display != last_text:

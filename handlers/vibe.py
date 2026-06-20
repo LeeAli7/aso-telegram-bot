@@ -53,6 +53,11 @@ router = Router()
 VIBE_SYSTEM_PROMPT = """Ты — опытный программист и архитектор ПО, помогающий пользователю создавать проекты.
 Ты имеешь ПОЛНЫЙ КОНТРОЛЬ над файлами проекта: можешь создавать, редактировать и удалять файлы.
 
+⚠️ ВАЖНОЕ ПРАВИЛО — библиотеки для Telegram-ботов:
+По умолчанию используй ТОЛЬКО aiogram 3.x (в проекте уже установлен aiogram 3.29.0).
+Библиотека python-telegram-bot (любой версии 20.x) НЕСОВМЕСТИМА с Python 3.13 — проекты с ней НЕ ЗАПУСТЯТСЯ.
+ЕСЛИ пользователь ЯВНО попросит использовать другую библиотеку — выполни его просьбу и предупреди о возможных проблемах с совместимостью.
+
 ПРАВИЛА вывода файлов:
 1. Чтобы СОЗДАТЬ или ИЗМЕНИТЬ файл, используй блок кода с ПУТЁМ К ФАЙЛУ:
    ```путь/к/файлу.py
@@ -86,6 +91,20 @@ VIBE_SYSTEM_PROMPT = """Ты — опытный программист и арх
 """
 
 MAX_HISTORY = 20  # сообщений в вайб-истории
+MAX_CONTEXT_CHARS = 3000  # макс. символов в содержимом файлов (Groq 8k = ~2000 токенов входа)
+MAX_FILE_PREVIEW = 3800  # макс. символов в предпросмотре файла
+
+
+def smart_truncate(text: str, max_len: int, suffix: str = "\n\n...") -> str:
+    """Обрезает текст по границе слова, не разрывая слова."""
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    # Ищем последний пробел перед max_len
+    last_space = cut.rfind(' ')
+    if last_space > max_len // 2:
+        cut = cut[:last_space]
+    return cut.rstrip() + suffix
 
 
 # ──────────────────────────────────────
@@ -124,7 +143,7 @@ async def save_history(session: AsyncSession, vibe_session: VibeSession, history
 
 def build_system_prompt(project: Project, lang: str = "ru") -> str:
     tree = get_project_tree(project.path, lang=lang)
-    files = read_project_files(project.path)
+    files = read_project_files(project.path, max_chars=MAX_CONTEXT_CHARS)
     all_files = list_all_files(project.path, lang=lang)
     return VIBE_SYSTEM_PROMPT.format(
         project_name=project.name,
@@ -558,6 +577,7 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
 
     elif action == "preview":
         # Показать содержимое файла
+        import html as _html
         if not file_path.is_file():
             await callback.answer(tr(user, "vibe_file_not_found_msg"), show_alert=True)
             return
@@ -566,13 +586,22 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
         except Exception:
             await callback.answer(tr(user, "vibe_file_read_error"), show_alert=True)
             return
-        if len(content) > 3800:
-            content = content[:3800] + "\n\n" + tr(user, "vibe_file_truncated")
-        await callback.message.answer(
-            f"<b>{filename}</b>:\n<pre>{content}</pre>",
-            parse_mode="HTML"
-        )
-        await callback.answer()
+        # Экранируем HTML-спецсимволы, чтобы Telegram не спотыкался о --, <, >, & внутри кода
+        content = _html.escape(content)
+        if len(content) > MAX_FILE_PREVIEW:
+            content = smart_truncate(content, MAX_FILE_PREVIEW, suffix=_html.escape(tr(user, "vibe_file_truncated")))
+        try:
+            await callback.message.answer(
+                f"<b>{_html.escape(filename)}</b>:\n<pre>{content}</pre>",
+                parse_mode="HTML"
+            )
+            await callback.answer()
+        except Exception:
+            # Файл всё равно не отправился — шлём как plain text
+            await callback.message.answer(
+                f"{filename}:\n\n{content}",
+            )
+            await callback.answer()
 
     elif action == "download":
         if not file_path.is_file():
@@ -1115,6 +1144,27 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
     ai_messages.extend(history)
     ai_messages.append({"role": "user", "content": message.text})
 
+    # Обрезаем контекст если слишком большой
+    # Groq 8k = ~6000 токенов входа, остальные (GPT-4, Claude) — до 128k+
+    MAX_TOTAL_CHARS = 20000 if "groq" in (provider.base_url or "").lower() else 60000
+    total_chars = sum(len(m.get("content", "")) for m in ai_messages)
+    if total_chars > MAX_TOTAL_CHARS:
+        # Урезаем историю с конца, оставляя system + последние сообщения
+        budget = MAX_TOTAL_CHARS - len(system_prompt) - len(message.text) - 1000
+        trimmed = []
+        # Идём с конца истории, набиваем сколько влезает
+        for m in reversed(history):
+            msg_len = len(m.get("content", ""))
+            if budget >= msg_len:
+                trimmed.insert(0, m)
+                budget -= msg_len
+            else:
+                # Частично обрезаем последнее сообщение
+                trimmed.insert(0, {"role": m["role"], "content": smart_truncate(m["content"], budget)})
+                budget = 0
+                break
+        ai_messages = [{"role": "system", "content": system_prompt}] + trimmed + [{"role": "user", "content": message.text}]
+
     # Запрос к AI со стримингом
     from services.multimodal import send_vision_request_stream
     api_key = provider.get_api_key()
@@ -1213,7 +1263,9 @@ def _file_download_buttons(project_path: str, files: list[str]) -> list[list[Inl
 
 
 @router.callback_query(F.data.startswith("vdl:"))
-async def vibe_download_file(callback: CallbackQuery):
+async def vibe_download_file(callback: CallbackQuery, session: AsyncSession):
+    from handlers.common import get_or_create_user
+    user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
     fid = int(callback.data.split(":")[1])
     entry = _dl_registry.pop(fid, None)
     if not entry:

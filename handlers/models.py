@@ -245,6 +245,10 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
             tr(lang, "models_default_set").format(name=model.model_name),
             parse_mode="HTML",
         )
+        await callback.message.answer(
+            tr(lang, "main_menu"),
+            reply_markup=main_menu(lang),
+        )
     elif action == "delete":
         pid = model.provider_id
         await session.execute(
@@ -255,6 +259,10 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
         await callback.message.edit_text(
             tr(lang, "models_deleted").format(name=model.model_name),
             parse_mode="HTML",
+        )
+        await callback.message.answer(
+            tr(lang, "main_menu"),
+            reply_markup=main_menu(lang),
         )
     elif action == "caps":
         await callback.message.edit_text(

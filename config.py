@@ -15,15 +15,15 @@ if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не задан в .env файле")
 
 # ── Database ──
-# База данных за пределами OneDrive — иначе SQLite тормозит из-за синхронизации
-_LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-DATABASE_DIR = os.path.join(_LOCALAPPDATA, "z-isxod-bot")
+# База данных в папке проекта (не в ~)
+DATABASE_DIR = os.path.join(current_dir, "data")
 DATABASE_PATH = os.path.join(DATABASE_DIR, "bot.db")
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{DATABASE_PATH}")
 DATABASE_DRIVER = "postgresql" if "postgresql" in DATABASE_URL else "sqlite"
 
-# Старый путь (на OneDrive) — для авто-миграции
-OLD_DATABASE_PATH = os.path.join(current_dir, "bot.db")
+# Старый путь (~/z-isxod-bot) — для авто-миграции
+OLD_DATABASE_DIR = os.path.join(os.path.expanduser("~"), "z-isxod-bot")
+OLD_DATABASE_PATH = os.path.join(OLD_DATABASE_DIR, "bot.db")
 
 # ── Redis (optional) ──
 REDIS_URL = os.getenv("REDIS_URL", "")

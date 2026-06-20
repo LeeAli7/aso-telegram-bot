@@ -19,7 +19,8 @@ class BasePlatform(abc.ABC):
 
     def get_python_cmd(self) -> str:
         """Возвращает имя Python-исполняемого файла на платформе."""
-        return "python3"
+        import sys
+        return sys.executable or "python3"
 
     def run_command(
         self, cmd: list[str], cwd: Optional[str] = None,

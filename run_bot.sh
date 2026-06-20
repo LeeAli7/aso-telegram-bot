@@ -1,5 +1,5 @@
-#!/bin/bash
-exec > >(cat) 2>&1
-cd "$(dirname "$0")"
-export PYTHONPATH=".venv/Lib/site-packages${PYTHONPATH:+:$PYTHONPATH}"
-exec "C:/Users/muham/AppData/Roaming/uv/python/cpython-3.11-windows-x86_64-none/python.exe" -u bot.py
+#!/usr/bin/env bash
+set +m
+cd /home/ali/projects/Aso-z || exit 1
+source .venv/bin/activate
+exec python3 -u bot.py > /tmp/bot_new.log 2>&1

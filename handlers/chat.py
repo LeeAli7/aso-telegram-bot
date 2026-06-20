@@ -1041,7 +1041,7 @@ async def handle_chat_mode_message(message: Message, session: AsyncSession, stat
 @router.message(StateFilter(None), F.text & ~F.text.startswith("/"))
 async def handle_chat_message(message: Message, session: AsyncSession, state: FSMContext, bot_username: str | None = None):
     # Игнорируем кнопки меню
-    MENU_TEXTS = {"Чат", "Chat", "Провайдеры", "Providers", "Настройки", "Settings", "Назад", "Back", "Отмена", "Cancel", "Сравнить", "Compare", "Очистить историю", "Clear history", "Сессии", "Sessions", "Новый чат", "New chat", "Главная", "Home", "Помощь", "Help", "Вайбкодинг", "Vibe Coding", "Сменить провайдера", "Switch provider"}
+    MENU_TEXTS = {"Чат", "Chat", "Провайдеры", "Providers", "Настройки", "Settings", "Назад", "Back", "Отмена", "Cancel", "Сравнить", "Compare", "Очистить историю", "Clear history", "Новый чат", "New chat", "Главная", "Home", "Помощь", "Help", "Вайбкодинг", "Vibe Coding", "Сменить провайдера", "Switch provider"}
     if message.text in MENU_TEXTS:
         return
 

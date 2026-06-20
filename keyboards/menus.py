@@ -388,25 +388,41 @@ def confirm_delete_inline(provider_id: int, lang: str = "ru") -> InlineKeyboardM
 # ---------------------------------------------------------------
 
 
-def sessions_list_inline(sessions: list, active_id: int | None, page: int = 0, total_pages: int = 1, lang: str = "ru") -> InlineKeyboardMarkup:
+def sessions_list_inline(sessions: list, active_id: int | None, page: int = 1, total_pages: int = 1, lang: str = "ru") -> InlineKeyboardMarkup:
     kb = []
     for s in sessions:
         active_mark = "• " if s.id == active_id else ""
-        display_name = s.title or str(s.id)
+        display_name = s.name or str(s.id)
         if display_name == "Новый чат":
             display_name = tr(lang, "session_name_default")
-        kb.append([InlineKeyboardButton(text=f"{active_mark}{display_name}", callback_data=f"session_switch:{s.id}")])
+        kb.append([
+            InlineKeyboardButton(text=f"{active_mark}{display_name}", callback_data=f"session_switch:{s.id}:{page}"),
+            InlineKeyboardButton(text="✏️", callback_data=f"session_rename:{s.id}"),
+            InlineKeyboardButton(text="🗑️", callback_data=f"session_delete:{s.id}"),
+        ])
+    # Пагинация
     nav_row = []
-    if page > 0:
-        nav_row.append(InlineKeyboardButton(text="←", callback_data=f"session_page:{page - 1}"))
-    if page + 1 < total_pages:
-        nav_row.append(InlineKeyboardButton(text="→", callback_data=f"session_page:{page + 1}"))
+    if page > 1:
+        nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"session_page:{page - 1}"))
+    nav_row.append(InlineKeyboardButton(text=f"{page}/{total_pages}", callback_data="session_noop"))
+    if page < total_pages:
+        nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"session_page:{page + 1}"))
     if nav_row:
         kb.append(nav_row)
+    # Нижняя строка: новая сессия, назад
     kb.append([
-        InlineKeyboardButton(text=tr(lang, "session_new"), callback_data="session_new"),
+        InlineKeyboardButton(text=f"➕ {tr(lang, 'session_new').strip()}", callback_data="session_new"),
+        InlineKeyboardButton(text=f"🔙 {tr(lang, 'back').strip()}", callback_data="session_back"),
     ])
-    kb.append([InlineKeyboardButton(text=tr(lang, "back"), callback_data="session_back")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def session_delete_confirm_inline(session_id: int, page: int, lang: str = "ru") -> InlineKeyboardMarkup:
+    """Инлайн-клавиатура подтверждения удаления сессии."""
+    kb = [
+        [InlineKeyboardButton(text=f"✅ {tr(lang, 'session_delete_yes')}", callback_data=f"session_confirm_delete:yes:{session_id}:{page}")],
+        [InlineKeyboardButton(text=f"❌ {tr(lang, 'session_delete_no')}", callback_data=f"session_confirm_delete:no:{session_id}:{page}")],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
@@ -537,7 +553,7 @@ def project_actions_inline(project_id: int, lang: str = "ru") -> InlineKeyboardM
                 InlineKeyboardButton(text=tr(lang, "vibe_download_zip"), callback_data=f"vibe_zip:{project_id}"),
             ],
             [
-                InlineKeyboardButton(text=tr(lang, "vibe_confirm_delete"), callback_data=f"vibe_delete:{project_id}"),
+                InlineKeyboardButton(text=tr(lang, "vibe_delete_project"), callback_data=f"vibe_delete:{project_id}"),
             ],
             [
                 InlineKeyboardButton(text=tr(lang, "back"), callback_data="vibe_list"),
@@ -578,33 +594,33 @@ def vibe_files_inline(files: list[str], lang: str = "ru") -> InlineKeyboardMarku
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def file_actions_inline(fname: str) -> InlineKeyboardMarkup:
+def file_actions_inline(fname: str, lang: str = "ru") -> InlineKeyboardMarkup:
     fid = _register_file_id(fname)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=tr("ru", "vibe_file_actions_view"), callback_data=f"vfb:{fid}:view"),
-                InlineKeyboardButton(text=tr("ru", "vibe_file_actions_download"), callback_data=f"vfb:{fid}:download"),
+                InlineKeyboardButton(text=tr(lang, "vibe_file_actions_view"), callback_data=f"vfb:{fid}:preview"),
+                InlineKeyboardButton(text=tr(lang, "vibe_file_actions_download"), callback_data=f"vfb:{fid}:download"),
             ],
-            [InlineKeyboardButton(text=tr("ru", "vibe_file_actions_delete"), callback_data=f"vfb:{fid}:delete_prompt")],
-            [InlineKeyboardButton(text=tr("ru", "vibe_file_actions_list"), callback_data="vibe_files_list")],
+            [InlineKeyboardButton(text=tr(lang, "vibe_file_actions_delete"), callback_data=f"vfb:{fid}:delete_prompt")],
+            [InlineKeyboardButton(text=tr(lang, "vibe_file_actions_list"), callback_data="vibe_files_list")],
         ]
     )
 
 
-def confirm_delete_file_inline(fname: str) -> InlineKeyboardMarkup:
+def confirm_delete_file_inline(fname: str, lang: str = "ru") -> InlineKeyboardMarkup:
     fid = _register_file_id(fname)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=tr("ru", "vibe_file_actions_confirm_delete"), callback_data=f"vfb:{fid}:confirm_delete"),
-                InlineKeyboardButton(text=tr("ru", "cancel"), callback_data=f"vfb:{fid}:view"),
+                InlineKeyboardButton(text=tr(lang, "vibe_file_actions_confirm_delete"), callback_data=f"vfb:{fid}:confirm_delete"),
+                InlineKeyboardButton(text=tr(lang, "cancel"), callback_data=f"vfb:{fid}:view"),
             ],
         ]
     )
 
 
-def vibe_run_inline(py_files: list[str]) -> InlineKeyboardMarkup:
+def vibe_run_inline(py_files: list[str], lang: str = "ru") -> InlineKeyboardMarkup:
     buttons = []
     for fname in sorted(py_files):
         fid = _register_file_id(fname)
@@ -612,18 +628,18 @@ def vibe_run_inline(py_files: list[str]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=fname, callback_data=f"vfb:{fid}:run"),
         ])
     buttons.append([
-        InlineKeyboardButton(text=tr("ru", "vibe_run_own_command"), callback_data="vibe_terminal_start"),
+        InlineKeyboardButton(text=tr(lang, "vibe_run_own_command"), callback_data="vibe_terminal_start"),
     ])
     buttons.append([
-        InlineKeyboardButton(text=tr("ru", "cancel"), callback_data="vibe_noop"),
+        InlineKeyboardButton(text=tr(lang, "cancel"), callback_data="vibe_noop"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def vibe_stop_run_inline() -> InlineKeyboardMarkup:
+def vibe_stop_run_inline(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=tr("ru", "vibe_stop"), callback_data="vibe_stop_process")],
+            [InlineKeyboardButton(text=tr(lang, "vibe_stop"), callback_data="vibe_stop_process")],
         ]
     )
 

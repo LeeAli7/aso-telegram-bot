@@ -107,8 +107,8 @@ async def main():
     dp.include_router(multimodal_settings_router)
     dp.include_router(models_router)
     dp.include_router(orchestrator_router)
-    dp.include_router(chat_router)
     dp.include_router(sessions_router)
+    dp.include_router(chat_router)
     dp.include_router(group_chat_router)
     dp.include_router(monitoring_router)
 
