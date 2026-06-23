@@ -18,6 +18,10 @@ if DATABASE_DRIVER == "postgresql":
     _engine_kwargs["pool_size"] = 20
     _engine_kwargs["max_overflow"] = 10
 
+# SQLite's do_ping() triggers MissingGreenlet in async mode
+if DATABASE_DRIVER != "postgresql":
+    _engine_kwargs["pool_pre_ping"] = False
+
 engine = create_async_engine(DATABASE_URL, **_engine_kwargs)
 
 # Включаем WAL mode для SQLite — быстрее параллельное чтение

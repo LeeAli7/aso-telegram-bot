@@ -1,5 +1,6 @@
 import json
 import sqlalchemy
+from typing import Optional
 from sqlalchemy import (
     BigInteger, String, Float, Integer,
     Boolean, Text, DateTime, ForeignKey
@@ -24,6 +25,7 @@ class User(Base):
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     show_reasoning: Mapped[bool] = mapped_column(Boolean, default=True)
+    safe_thinking: Mapped[bool] = mapped_column(Boolean, default=False)
     language: Mapped[str] = mapped_column(String(5), default="ru")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -48,21 +50,25 @@ class User(Base):
     modality_providers: Mapped[list["ModalityProvider"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
+    modality_endpoints: Mapped[list["ModalityEndpoint"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Provider(Base):
     __tablename__ = "providers"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     api_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     base_url: Mapped[str] = mapped_column(String(256), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
     active_model_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("models.id"), nullable=True)
 
-    user: Mapped["User"] = relationship(back_populates="providers")
+    user: Mapped[Optional["User"]] = relationship(back_populates="providers")
     models: Mapped[list["Model"]] = relationship(
         back_populates="provider", cascade="all, delete-orphan",
         foreign_keys="Model.provider_id",
@@ -104,20 +110,28 @@ class Model(Base):
     __tablename__ = "models"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     provider_id: Mapped[int] = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
     model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    fake_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    system_prompt_hidden: Mapped[str | None] = mapped_column(Text, nullable=True)
     temperature: Mapped[float] = mapped_column(Float, default=0.7)
     context_length: Mapped[int] = mapped_column(Integer, default=20)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_vision: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_stt: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_tts: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_documents: Mapped[bool] = mapped_column(Boolean, default=False)
     supports_web_search: Mapped[bool] = mapped_column(Boolean, default=False)
 
-    user: Mapped["User"] = relationship(back_populates="models")
+    @property
+    def display_name(self) -> str:
+        """Возвращает fake_name если задан, иначе model_name."""
+        return self.fake_name or self.model_name
+
+    user: Mapped[Optional["User"]] = relationship(back_populates="models")
     provider: Mapped["Provider"] = relationship(
         back_populates="models",
         foreign_keys=[provider_id],
@@ -148,6 +162,24 @@ class ModalityProvider(Base):
 
     __table_args__ = (
         sqlalchemy.UniqueConstraint("user_id", "modality", name="uq_user_modality"),
+    )
+
+
+class ModalityEndpoint(Base):
+    """Лёгкий эндпоинт для узкой мультимодальной задачи.
+    Ссылается на Model (которая содержит провайдера и model_name)."""
+    __tablename__ = "modality_endpoints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    modality: Mapped[str] = mapped_column(String(16), nullable=False)
+    model_id: Mapped[int] = mapped_column(Integer, ForeignKey("models.id"), nullable=False)
+
+    user: Mapped["User"] = relationship(back_populates="modality_endpoints")
+    model: Mapped["Model"] = relationship(lazy="joined")
+
+    __table_args__ = (
+        sqlalchemy.UniqueConstraint("user_id", "modality", name="uq_user_modality_endpoint"),
     )
 
 
@@ -251,3 +283,20 @@ class VibeSession(Base):
 
     user: Mapped["User"] = relationship(back_populates="vibe_session")
     project: Mapped["Project"] = relationship(back_populates="vibe_sessions")
+
+
+class UserQuota(Base):
+    """Квота запросов к системному провайдеру (лимит на 12 часов)."""
+    __tablename__ = "user_quotas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    provider_id: Mapped[int] = mapped_column(Integer, ForeignKey("providers.id"), nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+    window_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    subscription_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    user: Mapped["User"] = relationship()
+    __table_args__ = (
+        sqlalchemy.UniqueConstraint("user_id", "provider_id", name="uq_user_provider_quota"),
+    )

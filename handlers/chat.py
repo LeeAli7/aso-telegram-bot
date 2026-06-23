@@ -9,10 +9,10 @@ import logging
 import time
 import re
 
-from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse, Model
+from database.models import Provider, Message as DbMessage, GroupSetting, User, BotResponse, Model, ModalityEndpoint
 from keyboards.menus import main_menu, sessions_list_inline
 from services.ai_client import send_message
-from handlers.common import get_or_create_user, is_reasoning_enabled
+from handlers.common import get_or_create_user, is_reasoning_enabled, is_savereasoning_enabled
 from services.translations import tr
 from services.session_service import (
     get_or_create_active_session,
@@ -20,7 +20,10 @@ from services.session_service import (
     auto_name_session,
     create_new_session,
 )
-from services.multimodal import resolve_modality_provider
+from services.multimodal import (
+    resolve_modality_endpoint, get_main_chat_model,
+    check_main_provider_capability,
+)
 from aiogram.filters import StateFilter
 from states.chat import ChatMode
 from utils.name_detector import GroupMentionDetector
@@ -100,7 +103,7 @@ _LATEX_UNICODE = [
     # Специальные
     (r'\\infty', '∞'), (r'\\partial', '∂'), (r'\\nabla', '∇'),
     (r'\\degree', '°'), (r'\\circ', '°'), (r'\\angle', '∠'),
-    (r'\\triangle', '△'), (r'\\square', '□'),
+    (r'\\triangle', ''), (r'\\square', '□'),
     (r'\\ldots', '…'), (r'\\cdots', '…'), (r'\\dots', '…'),
     (r'\\vdots', '⋮'), (r'\\ddots', '⋱'), (r'\\sum', 'Σ'), (r'\\prod', 'Π'),
     (r'\\int', '∫'), (r'\\oint', '∮'),
@@ -468,9 +471,20 @@ def _split_table_row(raw: str) -> list[str]:
 
 
 async def get_active_provider(session: AsyncSession, user_id: int) -> Provider | None:
+    # Сначала ищем собственного провайдера пользователя
     result = await session.execute(
         select(Provider).where(
             Provider.user_id == user_id,
+            Provider.is_active == True
+        )
+    )
+    provider = result.scalar_one_or_none()
+    if provider:
+        return provider
+    # Если нет — проверяем активный системный провайдер
+    result = await session.execute(
+        select(Provider).where(
+            Provider.is_system == True,
             Provider.is_active == True
         )
     )
@@ -534,6 +548,12 @@ async def save_messages(
     await session.commit()
 
 
+def clean_think_tags(text: str) -> str:
+    """Удаляет <think>...</think> блоки из текста (Qwen-style reasoning)."""
+    import re as _re
+    return _re.sub(r'<think>.*?</think>', '', text, flags=_re.DOTALL).strip()
+
+
 def split_text(text: str, max_len: int = 4096) -> list[str]:
     if len(text) <= max_len:
         return [text]
@@ -593,7 +613,7 @@ async def async_send_chunks(message: Message, text: str, delay: float = 0.4, **k
 
 
 def _thinking_frames(lang: str) -> list[str]:
-    base = tr(lang, "thinking")  # e.g. "🤔 <i>Thinking...</i>"
+    base = tr(lang, "thinking")  # e.g. " <i>Thinking...</i>"
     root = base.replace("...</i>", "").replace("..</i>", "").replace(".</i>", "").replace("</i>", "")
     return [
         f"{root}</i>",
@@ -643,6 +663,7 @@ async def stream_and_display(
     message: Message,
     stream_gen,
     show_reasoning: bool = True,
+    save_reasoning: bool = False,
     lang: str = "ru",
 ) -> tuple[str, Message | None]:
     """
@@ -650,6 +671,7 @@ async def stream_and_display(
     В приватных чатах: sendMessageDraft (плавно, без "изменено") + sendRichMessage (финал).
     В группах: старый метод через editMessageText.
     Если show_reasoning=True и есть «мысли» — показывает их в стриме.
+    save_reasoning=True — сохраняет размышления в тексте ответа.
     Возвращает (полный_текст, финальное_сообщение).
     """
     from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
@@ -662,7 +684,7 @@ async def stream_and_display(
 
     # Для групп/каналов — старый fallback
     if not is_private:
-        return await _stream_legacy(message, stream_gen, show_reasoning, lang)
+        return await _stream_legacy(message, stream_gen, show_reasoning, save_reasoning, lang)
 
     # Уникальный draft_id для sendMessageDraft
     draft_id = int(_time.monotonic() * 10000) % (2**31 - 1)
@@ -672,16 +694,33 @@ async def stream_and_display(
     full_text = ""
     full_thoughts = ""
     reasoning_done = False
+    in_think_tag = False  # внутри <think>...</think> тега (Qwen-style)
+    _think_partial = ""  # буфер для разорванных <think>/</think> между SSE-чанками
+    thinking_draft_shown = False  # показывали ли blockquote с размышлениями в draft
     last_update = _time.monotonic()
     last_typing = _time.monotonic()
     UPDATE_INTERVAL = 0.3
     TYPING_INTERVAL = 4.0
+    draft_alive = True
 
     # Отправляем начальный черновик (пустой текст = "Thinking...")
     try:
         await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text="")
     except Exception:
         pass
+
+    async def _update_draft(text: str, **kwargs) -> bool:
+        """Update draft if alive. No promotion — всё в одно сообщение в конце."""
+        nonlocal draft_alive
+        if draft_alive:
+            try:
+                await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=text, **kwargs)
+                return True
+            except Exception:
+                # Draft умер (Telegram сам удалил) — не создаём запасное сообщение
+                draft_alive = False
+                return False
+        return False
 
     try:
         async for content_chunk, reasoning_chunk in stream_gen:
@@ -697,64 +736,164 @@ async def stream_and_display(
                     pass
                 last_typing = now_t
 
-            # Phase 1: reasoning
-            if reasoning_chunk and not content_chunk and not reasoning_done:
+            # Всегда захватываем reasoning_content, даже если он пришёл вместе с контентом
+            if reasoning_chunk and not reasoning_done:
                 full_thoughts += reasoning_chunk
+
+            # Phase 1: только reasoning_content, контента ещё нет — обновляем draft
+            if reasoning_chunk and not content_chunk and not reasoning_done:
                 if show_reasoning:
                     now = _time.monotonic()
                     if now - last_update < UPDATE_INTERVAL:
                         continue
                     display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
-                    try:
-                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display[:4000], parse_mode="HTML")
-                    except Exception:
-                        pass
+                    await _update_draft(display[:4000], parse_mode="HTML")
                     last_update = now
                 continue
 
-            # Phase 2: first content — финализируем размышления в draft, стримим контент
+            chunk = content_chunk or ''
+            if not chunk:
+                continue
+
+            # Phase 2: первый контент — финализируем фазу размышлений
             if not reasoning_done:
                 reasoning_done = True
                 if show_reasoning and full_thoughts.strip():
                     display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
-                    try:
-                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display[:4000], parse_mode="HTML")
-                    except Exception:
-                        pass
+                    await _update_draft(display[:4000], parse_mode="HTML")
                 else:
                     # Очищаем draft для контента
-                    try:
-                        await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text="")
-                    except Exception:
-                        pass
+                    await _update_draft("")
 
-            # Phase 3: content streaming
-            full_text += content_chunk or ''
+            # Phase 3: умное накопление контента с обработкой <think> тегов
+            # Qwen/Groq кладут размышления в content с тегами <think>...</think>
+            # Используем _think_partial буфер для случая, когда тег разорван между SSE-чанками
+            to_process = _think_partial + chunk
+            _think_partial = ""
+
+            while to_process:
+                if not in_think_tag:
+                    tag_start = to_process.find('<think>')
+                    if tag_start >= 0:
+                        # Текст до <think> — обычный контент
+                        full_text += to_process[:tag_start]
+                        to_process = to_process[tag_start + 7:]  # скипаем <think>
+                        in_think_tag = True
+                        continue
+
+                    # Нет полного тега — проверяем, не разорван ли он на границе
+                    # Оставляем последние 6 символов в буфере на случай <think>
+                    if len(to_process) >= 6:
+                        # 6+ символов — точно не partial от <think> (который 6 символов)
+                        full_text += to_process[:-6]
+                        _think_partial = to_process[-6:]
+                    elif len(to_process) >= 5 and to_process.startswith(('<thin', '<thi', '<th', '<t', '<')):
+                        # Может быть началом <think>? Сохраняем весь short chunk в буфер
+                        _think_partial = to_process
+                    elif len(to_process) >= 5:
+                        full_text += to_process
+                    else:
+                        # < 5 символов — копим в буфер до следующего чанка
+                        _think_partial = to_process
+                    to_process = ""
+                else:
+                    tag_end = to_process.find('</think>')
+                    if tag_end >= 0:
+                        full_thoughts += to_process[:tag_end]
+                        to_process = to_process[tag_end + 8:]  # скипаем </think>
+                        in_think_tag = False
+                        # Показываем завершённый блок размышлений
+                        if show_reasoning and full_thoughts.strip():
+                            display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
+                            await _update_draft(display[:4000], parse_mode="HTML")
+                            last_update = _time.monotonic()
+                        continue
+
+                    # </think> ещё не пришёл — проверяем partial на границе
+                    if len(to_process) >= 7:
+                        full_thoughts += to_process[:-7]
+                        _think_partial = to_process[-7:]
+                    elif len(to_process) >= 6 and to_process.startswith(('</thin', '</thi', '</th', '</t', '</', '<')):
+                        _think_partial = to_process
+                    elif len(to_process) >= 6:
+                        full_thoughts += to_process
+                    else:
+                        _think_partial = to_process
+                    to_process = ""
+
+            # Update draft periodically with current content
             now = _time.monotonic()
             if now - last_update < UPDATE_INTERVAL:
                 continue
             display = _escape_html(full_text.strip())[:4000]
-            try:
-                await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=display, parse_mode="HTML")
-            except Exception:
-                pass
+            await _update_draft(display, parse_mode="HTML")
             last_update = now
 
     except Exception as e:
         return tr(lang, "error", error=e), None
 
     main_text = full_text.strip()
-    if not main_text:
-        if show_reasoning and full_thoughts.strip():
-            display = f"<blockquote>{_escape_html(full_thoughts.strip())}</blockquote>"
-            return display, None
-        return tr(lang, "empty_response"), None
+
+    # Fallback: <think> теги, которые могли проскочить mid-stream
+    if '<think>' in main_text:
+        import re as _re
+        think_match = _re.search(r'<think>(.*?)</think>', main_text, _re.DOTALL)
+        if think_match:
+            extracted = think_match.group(1).strip()
+            main_text = _re.sub(r'<think>.*?</think>', '', main_text, flags=_re.DOTALL).strip()
+
+            if save_reasoning and extracted and not full_thoughts.strip():
+                full_thoughts = extracted
+            elif show_reasoning and extracted:
+                # Show as blockquote in draft
+                display = f"<blockquote>{_escape_html(extracted)}</blockquote>"
+                await _update_draft(display[:4000], parse_mode="HTML")
 
     # Логируем сырой ответ AI для отладки
-    _log.info(f"AI raw reply (first 200): {main_text[:200]}")
+    _log.info(f"AI raw reply (first 200): {(full_text or full_thoughts)[:200]}")
 
-    # ФИНАЛ: отправляем Rich Message с полным форматированием
-    html_reply = markdown_to_html(main_text)
+    # Если full_text пуст — значит модель положила ВСЁ в <think> теги (Qwen).
+    # Используем full_thoughts как основной текст, а в блокнот выводить нечего.
+    if not main_text and full_thoughts.strip():
+        main_text = full_thoughts.strip()
+        full_thoughts = ""
+
+    # Собираем финальный HTML
+    if not main_text and not full_thoughts.strip():
+        return tr(lang, "empty_response"), None
+
+    html_reply = markdown_to_html(main_text) if main_text else ""
+
+    # Показываем размышления в blockquote в финале — при save_reasoning (независимо от show_reasoning)
+    # При show_reasoning=true + save_reasoning=false: показывали в draft, но в финале нет
+    if full_thoughts.strip() and save_reasoning:
+        reasoning_html = markdown_to_html(full_thoughts.strip())
+        reasoning_html = reasoning_html.replace('\n', '<br>')
+        reasoning_block = f"<blockquote>{reasoning_html}</blockquote>"
+        if html_reply:
+            html_reply = reasoning_block + "\n\n" + html_reply
+        else:
+            html_reply = reasoning_block
+    elif show_reasoning and full_thoughts.strip() and not html_reply and not save_reasoning:
+        # Нет контента, только мысли — показываем как blockquote в любом случае
+        _log.info(f"Thoughts-only response: {full_thoughts.strip()[:200]}")
+        reasoning_html = markdown_to_html(full_thoughts.strip())
+        reasoning_html = reasoning_html.replace('\n', '<br>')
+        return f"<blockquote>{reasoning_html}</blockquote>", None
+
+    # sendRichMessage НЕ рендерит \n как переносы, заменяем на <br>
+    # Это безопасно — html_reply уже содержит только HTML-теги после markdown_to_html
+    if html_reply:
+        html_reply = html_reply.replace('\n', '<br>')
+
+    # Анти-дёрганье: показываем в draft то же, что отправится в rich message
+    if draft_alive:
+        try:
+            preview = _truncate_html_safe(html_reply, 4000)
+            await bot.send_message_draft(chat_id=chat_id, draft_id=draft_id, text=preview, parse_mode="HTML")
+        except Exception:
+            pass
+
     try:
         final_msg = await bot.send_rich_message(
             chat_id=chat_id,
@@ -781,6 +920,7 @@ async def _stream_legacy(
     message: Message,
     stream_gen,
     show_reasoning: bool = True,
+    save_reasoning: bool = False,
     lang: str = "ru",
 ) -> tuple[str, Message | None]:
     """Старый метод стриминга через editMessageText (для групп/каналов)."""
@@ -793,6 +933,9 @@ async def _stream_legacy(
     last_update = time.monotonic()
     UPDATE_INTERVAL = 0.5
     reasoning_done = False
+    in_think_tag = False  # внутри <think>...</think> (Qwen-style)
+    _think_partial = ""  # буфер для разорванных тегов между SSE-чанками
+    thinking_draft_shown = False
     response_msg = None
     last_text = None
 
@@ -816,8 +959,12 @@ async def _stream_legacy(
                 await _safe_edit(status_msg, tr(lang, "stopped"), parse_mode="HTML")
                 return full_text, status_msg
 
-            if reasoning_chunk and not content_chunk and not reasoning_done:
+            # Всегда захватываем reasoning_content, даже если он пришёл вместе с контентом
+            if reasoning_chunk and not reasoning_done:
                 full_thoughts += reasoning_chunk
+
+            # Phase 1: только reasoning_content, контента ещё нет — обновляем draft
+            if reasoning_chunk and not content_chunk and not reasoning_done:
                 if not show_reasoning:
                     continue
                 now = time.monotonic()
@@ -827,6 +974,10 @@ async def _stream_legacy(
                 display = tr(lang, "thinking_processing") + "\n<blockquote>" + t + "</blockquote>"
                 await _safe_edit(status_msg, display[:4000], parse_mode="HTML")
                 last_update = now
+                continue
+
+            chunk = content_chunk or ''
+            if not chunk:
                 continue
 
             if not reasoning_done:
@@ -840,7 +991,49 @@ async def _stream_legacy(
                     await _safe_edit(status_msg, tr(lang, "done"), parse_mode="HTML")
                 response_msg = await message.answer("\u258c", parse_mode="HTML")
 
-            full_text += content_chunk or ''
+            # Phase 3: умное накопление контента с обработкой <think> тегов
+            to_process = _think_partial + chunk
+            _think_partial = ""
+            while to_process:
+                if not in_think_tag:
+                    tag_start = to_process.find('<think>')
+                    if tag_start >= 0:
+                        full_text += to_process[:tag_start]
+                        to_process = to_process[tag_start + 7:]
+                        in_think_tag = True
+                        continue
+                    if len(to_process) >= 6:
+                        full_text += to_process[:-6]
+                        _think_partial = to_process[-6:]
+                    elif len(to_process) >= 5 and to_process.startswith(('<thin', '<thi', '<th', '<t', '<')):
+                        _think_partial = to_process
+                    elif len(to_process) >= 5:
+                        full_text += to_process
+                    else:
+                        _think_partial = to_process
+                    to_process = ""
+                else:
+                    tag_end = to_process.find('</think>')
+                    if tag_end >= 0:
+                        full_thoughts += to_process[:tag_end]
+                        to_process = to_process[tag_end + 8:]
+                        in_think_tag = False
+                        if show_reasoning and full_thoughts.strip():
+                            t = _escape_html(full_thoughts.strip())[:3700]
+                            display = tr(lang, "thinking_thoughts") + "\n<blockquote>" + t + "</blockquote>"
+                            await _safe_edit(status_msg, display[:4000], parse_mode="HTML")
+                        continue
+                    if len(to_process) >= 7:
+                        full_thoughts += to_process[:-7]
+                        _think_partial = to_process[-7:]
+                    elif len(to_process) >= 6 and to_process.startswith(('</thin', '</thi', '</th', '</t', '</', '<')):
+                        _think_partial = to_process
+                    elif len(to_process) >= 6:
+                        full_thoughts += to_process
+                    else:
+                        _think_partial = to_process
+                    to_process = ""
+
             now = time.monotonic()
             if now - last_update < UPDATE_INTERVAL:
                 continue
@@ -854,22 +1047,65 @@ async def _stream_legacy(
         return tr(lang, "error", error=e), None
 
     main_text = full_text.strip()
-    if not main_text:
-        if show_reasoning and full_thoughts.strip():
-            t = _escape_html(full_thoughts.strip())[:3800]
-            display = tr(lang, "thinking_thoughts") + "\n<blockquote>" + t + "</blockquote>"
-            await _safe_edit(status_msg, display, parse_mode="HTML")
-            return display, status_msg
+
+    # Fallback: <think> теги, которые могли проскочить mid-stream
+    if '<think>' in main_text:
+        import re as _re
+        think_match = _re.search(r'<think>(.*?)</think>', main_text, _re.DOTALL)
+        if think_match:
+            extracted = think_match.group(1).strip()
+            main_text = _re.sub(r'<think>.*?</think>', '', main_text, flags=_re.DOTALL).strip()
+            if save_reasoning and extracted and not full_thoughts.strip():
+                full_thoughts = extracted
+            elif show_reasoning and extracted:
+                t = _escape_html(extracted)[:3700]
+                display = tr(lang, "thinking_thoughts") + "\n<blockquote>" + t + "</blockquote>"
+                await _safe_edit(status_msg, display[:4000], parse_mode="HTML")
+
+    # Если full_text пуст — значит модель положила ВСЁ в <think> теги (Qwen).
+    if not main_text and full_thoughts.strip():
+        main_text = full_thoughts.strip()
+        full_thoughts = ""
+
+    # Собираем финальный HTML
+    if not main_text and not full_thoughts.strip():
         await _safe_edit(status_msg, tr(lang, "empty_response"), parse_mode="HTML")
         return tr(lang, "empty_response"), None
 
+    html_reply = markdown_to_html(main_text) if main_text else ""
+
+    # Показываем размышления в blockquote в финале — при save_reasoning (независимо от show_reasoning)
+    if full_thoughts.strip() and save_reasoning:
+        reasoning_html = markdown_to_html(full_thoughts.strip())
+        reasoning_html = reasoning_html.replace('\n', '<br>')
+        reasoning_block = f"<blockquote>{reasoning_html}</blockquote>"
+        if html_reply:
+            html_reply = reasoning_block + "\n\n" + html_reply
+        else:
+            html_reply = reasoning_block
+    elif show_reasoning and full_thoughts.strip() and not html_reply and not save_reasoning:
+        reasoning_html = markdown_to_html(full_thoughts.strip())
+        reasoning_html = reasoning_html.replace('\n', '<br>')
+        display = tr(lang, "thinking_thoughts") + "\n<blockquote>" + reasoning_html + "</blockquote>"
+        await _safe_edit(status_msg, display, parse_mode="HTML")
+        return display, status_msg
+
+    if html_reply:
+        html_reply = html_reply.replace('\n', '<br>')
+
     if response_msg:
-        html_reply = markdown_to_html(main_text)
         first_chunk = _truncate_html_safe(_strip_tables(html_reply), 4000)
         try:
             await response_msg.edit_text(first_chunk, parse_mode="HTML")
         except:
             pass
+        # Send remaining chunks beyond the 4000-char edit cap
+        remaining = _strip_tables(html_reply)[len(first_chunk):]
+        if remaining:
+            try:
+                await async_send_chunks(response_msg, remaining, delay=0.4, parse_mode="HTML")
+            except Exception:
+                pass
     return main_text, response_msg or status_msg
 
 
@@ -877,6 +1113,7 @@ async def stream_and_send(
     message: Message,
     stream_gen,
     show_reasoning: bool = True,
+    save_reasoning: bool = False,
     lang: str = "ru",
 ) -> tuple[str, Message | None]:
     """
@@ -884,8 +1121,8 @@ async def stream_and_send(
     Возвращает (полный_текст, последнее_сообщение_бота) — всегда валидный message_id
     для BotResponse (даже для коротких ответов, где всё влезло в status_msg).
     """
-    reply, status_msg = await stream_and_display(message, stream_gen, show_reasoning=show_reasoning, lang=lang)
-    if reply.startswith("⚠️"):
+    reply, status_msg = await stream_and_display(message, stream_gen, show_reasoning=show_reasoning, save_reasoning=save_reasoning, lang=lang)
+    if reply.startswith("[!]"):
         return reply, None
 
     # При использовании sendRichMessage весь ответ уже отправлен.
@@ -1067,7 +1304,7 @@ async def _find_public_user(session: AsyncSession, group_id: int) -> int | None:
 @router.message(Command("cancel"))
 async def cancel_generation(message: Message):
     await _cancel_flags.set(message.from_user.id)
-    await message.reply("⏹ Stopping generation...")
+    await message.reply(" Stopping generation...")
 
 
 # ──────────────────────────────────────
@@ -1079,21 +1316,26 @@ async def cancel_generation(message: Message):
 async def cmd_web_search(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = user.language or "ru"
-    model = await resolve_modality_provider(session, user.id, "web_search")
 
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported",
-               modality=tr(lang, "modality_web_search"))
-            + "\n\nНастрой отдельную модель в "
-            "Настройки → Мультимодальность → Поиск в интернете.",
-        )
-        return
+    # Phase 1: Find web search endpoint
+    search_model = await resolve_modality_endpoint(session, user.id, "web_search")
+    if not search_model:
+        main_cap = await check_main_provider_capability(session, user.id, "web_search")
+        if main_cap:
+            search_model = main_cap[1]
+        else:
+            await message.answer(
+                tr(lang, "multimodal_not_supported",
+                   modality=tr(lang, "modality_web_search"))
+                + "\n\nНастрой отдельную модель в "
+                "Настройки → Мультимодальность → Поиск в интернете.",
+            )
+            return
 
     query = message.text.removeprefix("/search").strip()
     if not query:
         await message.answer(
-            "🔍 Укажи запрос после /search\n"
+            " Укажи запрос после /search\n"
             "Например: <code>/search погода в Москве</code>",
             parse_mode="HTML",
         )
@@ -1101,19 +1343,28 @@ async def cmd_web_search(message: Message, session: AsyncSession):
 
     await message.bot.send_chat_action(message.chat.id, "typing")
 
-    history = await get_history(session, user.id, model.provider.id, model.context_length)
+    # Phase 2: Send query to main chat provider with search context
+    main_chat = await get_main_chat_model(session, user.id)
+    if not main_chat:
+        await message.answer(tr(lang, "no_active_provider"))
+        return
+    main_provider, main_model = main_chat
+
+    history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+    search_context = f"[Search via {search_model.provider.name}/{search_model.model_name}]\nQuery: {query}"
     stream_gen = send_message_stream(
-        model.provider, history, query, model=model, lang=lang
+        main_provider, history, search_context, model=main_model, lang=lang
     )
     reply, _ = await stream_and_send(
         message, stream_gen,
         show_reasoning=is_reasoning_enabled(user),
+        save_reasoning=is_savereasoning_enabled(user),
         lang=lang,
     )
 
-    if not reply.startswith("⚠️"):
+    if not reply.startswith("[!]"):
         await save_messages(
-            session, user.id, model.provider.id,
+            session, user.id, main_provider.id,
             f"[Поиск] {query}", reply,
         )
 
@@ -1209,7 +1460,7 @@ async def switch_model_in_chat(message: Message, session: AsyncSession):
     models_result = await session.execute(
         select(Model).where(
             Model.provider_id == provider.id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         ).order_by(Model.is_default.desc(), Model.id)
     )
     models = models_result.scalars().all()
@@ -1217,10 +1468,20 @@ async def switch_model_in_chat(message: Message, session: AsyncSession):
         await message.answer(tr(user, "no_models_provider"))
         return
 
+    # Filter out multimodal-only models
+    from sqlalchemy import select as _select
+    me_result = await session.execute(
+        _select(ModalityEndpoint.model_id).where(
+            ModalityEndpoint.user_id == user.id,
+        )
+    )
+    modality_ids = {row[0] for row in me_result.fetchall()}
+    models = [m for m in models if m.id not in modality_ids or m.is_default]
+
     from keyboards.menus import chat_models_switch_inline
     await message.answer(
         tr(user, "choose_model"),
-        reply_markup=chat_models_switch_inline(models, provider.id, user.language or "ru")
+        reply_markup=chat_models_switch_inline(models, provider.id, user.language or "ru", active_model_id=provider.active_model_id)
     )
 
 
@@ -1232,24 +1493,42 @@ async def chat_select_model(callback: CallbackQuery, session: AsyncSession):
     result = await session.execute(select(Model).where(Model.id == model_id))
     model = result.scalar_one_or_none()
     if not model:
-        await callback.message.edit_text(tr(None, "model_not_found"))
+        await callback.message.edit_text("Model not found.")
         return
 
-    provider_result = await session.execute(select(Provider).where(Provider.id == model.provider_id))
+    from sqlalchemy.orm import selectinload
+    provider_result = await session.execute(
+        select(Provider)
+        .options(selectinload(Provider.user))
+        .where(Provider.id == model.provider_id)
+    )
     provider = provider_result.scalar_one_or_none()
     if not provider:
-        await callback.message.edit_text(tr(None, "provider_not_found"))
+        await callback.message.edit_text("Provider not found.")
         return
 
     provider.active_model_id = model.id
+
+    # Also update is_default flag so the model list shows asterisk correctly
+    await session.execute(
+        Model.__table__.update().where(
+            Model.provider_id == model.provider_id,
+            (Model.user_id == provider.user_id) | (Model.is_system == True),
+        ).values(is_default=False)
+    )
+    model.is_default = True
     await session.commit()
+
+    user_lang = provider.user.language if provider.user else "ru"
     await callback.message.edit_text(
-        tr(provider.user, "model_switched", model=model.model_name) if provider.user else f"\u2705 Model switched to <b>{model.model_name}</b>",
+        tr(provider.user, "model_switched", model=model.display_name) if provider.user
+        else f" Model switched to <b>{model.display_name}</b>",
         parse_mode="HTML",
     )
     await callback.message.answer(
-        tr(provider.user, "model_active", model=model.model_name) if provider.user else f"Now active: <b>{model.model_name}</b>.",
-        reply_markup=chat_menu(provider.user.language if provider.user else "ru"),
+        tr(provider.user, "model_active", model=model.model_name) if provider.user
+        else f"Now active: <b>{model.model_name}</b>.",
+        reply_markup=chat_menu(user_lang),
     )
 
 
@@ -1274,6 +1553,15 @@ async def handle_chat_mode_message(message: Message, session: AsyncSession, stat
     if not provider:
         await message.answer(tr(user, "no_active_provider"))
         return
+
+    # Quota check for system provider
+    if provider.is_system:
+        from services.system_provider import check_quota, increment_quota
+        allowed, msg = await check_quota(session, user.id, provider.id, lang=user.language or "ru")
+        if not allowed:
+            await message.answer(msg)
+            return
+
     await message.bot.send_chat_action(message.chat.id, "typing")
     
     # Получаем активную сессию для истории
@@ -1283,9 +1571,12 @@ async def handle_chat_mode_message(message: Message, session: AsyncSession, stat
     from services.ai_client import send_message_stream
     stream_gen = send_message_stream(provider, history, message.text, lang=user.language or "ru")
     from keyboards.menus import chat_menu
-    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
-    if not reply.startswith("⚠"):
+    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
+    if not reply.startswith("[!]"):
         await save_messages(session, user.id, provider.id, message.text, reply, chat_type="dm", session_id=chat_session.id)
+        # Увеличиваем счётчик квоты для системного провайдера
+        if provider.is_system:
+            await increment_quota(session, user.id, provider.id)
     
     # Авто-именование сессии
     if chat_session.name == tr(None, "session_name_default"):
@@ -1343,6 +1634,14 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
             await message.answer(tr(lang, "no_provider_private"))
         return
 
+    # Quota check for system provider
+    if provider.is_system:
+        from services.system_provider import check_quota, increment_quota
+        allowed, msg = await check_quota(session, user.id, provider.id, lang=user.language or "ru")
+        if not allowed:
+            await message.answer(msg)
+            return
+
     # Circuit breaker — проверяем, не заблокирован ли провайдер
     from services.circuit_breaker import get_circuit_breaker
     cb = get_circuit_breaker()
@@ -1367,20 +1666,24 @@ async def handle_chat_message(message: Message, session: AsyncSession, state: FS
     # Стриминг + отправка (без дублирования)
     from services.ai_client import send_message_stream
     stream_gen = send_message_stream(provider, history, message.text, lang=user.language or "ru")
-    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
+    reply, last_msg = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
 
     # Circuit breaker — записываем результат
-    if reply.startswith("⚠️"):
+    if reply.startswith("[!]"):
         cb.record_failure(provider.id)
     else:
         cb.record_success(provider.id)
 
     # Сохраняем сообщения (только если не ошибка)
-    if not reply.startswith("⚠️"):
+    if not reply.startswith("[!]"):
         await save_messages(session, api_owner.id, provider.id, message.text, reply,
                             chat_type=chat_type if chat_type in ("group", "supergroup") else "dm",
                             chat_id=message.chat.id if chat_type in ("group", "supergroup") else None,
                             session_id=chat_session.id)
+        # Увеличиваем счётчик квоты для системного провайдера
+        if provider.is_system:
+            from services.system_provider import increment_quota
+            await increment_quota(session, user.id, provider.id)
 
     # В группах сохраняем BotResponse для reply-маршрутизации
     if chat_type in ("group", "supergroup") and last_msg:

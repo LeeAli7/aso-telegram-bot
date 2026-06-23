@@ -80,7 +80,7 @@ class InputValidator:
     async def validate_provider_url(message: Message, url: str, provider_type: str) -> bool:
         """Проверка доступности URL провайдера"""
         if not InputValidator.validate_url(url):
-            await message.answer("❌ Invalid URL format. Please enter a valid URL.")
+            await message.answer(" Invalid URL format. Please enter a valid URL.")
             return False
         
         try:
@@ -89,13 +89,13 @@ class InputValidator:
                 # For most providers, we just want to ensure the URL is reachable
                 if response.status_code < 500:
                     return True
-                await message.answer("❌ Provider URL is not accessible. Please check the URL.")
+                await message.answer(" Provider URL is not accessible. Please check the URL.")
                 return False
         except httpx.TimeoutException:
-            await message.answer("❌ Connection timeout. Please check your network and try again.")
+            await message.answer(" Connection timeout. Please check your network and try again.")
             return False
         except Exception as e:
-            await message.answer(f"❌ Error checking URL: {e}")
+            await message.answer(f" Error checking URL: {e}")
             return False
     
     @staticmethod

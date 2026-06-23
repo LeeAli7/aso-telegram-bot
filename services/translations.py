@@ -180,7 +180,7 @@ TRANSLATIONS = {
         ),
         "chat_how_can_i_help": "Чем могу помочь?",
         "help_text": (
-            "<b>Справка по боту @aiAsobot</b>\n\n"
+            "<b>Справка по боту {bot_name}</b>\n\n"
             "<b>Главное меню</b>\n"
             "Чат — начать общение с ИИ\n"
             "Настройки — провайдеры, язык\n"
@@ -640,7 +640,7 @@ TRANSLATIONS = {
         ),
         "chat_how_can_i_help": "How can I help?",
         "help_text": (
-            "<b>Help for @aiAsobot</b>\n\n"
+            "<b>Help for {bot_name}</b>\n\n"
             "<b>Main Menu</b>\n"
             "Chat — start talking to AI\n"
             "Settings — providers, language\n"

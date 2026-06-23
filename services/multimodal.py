@@ -18,10 +18,94 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from services.translations import tr
 
+# Optional rich-document parsers
+_HAS_PDF = False
+_HAS_DOCX = False
+_HAS_XLSX = False
+try:
+    import fitz  # PyMuPDF
+    _HAS_PDF = True
+except ImportError:
+    pass
+try:
+    import docx
+    _HAS_DOCX = True
+except ImportError:
+    pass
+try:
+    import openpyxl
+    _HAS_XLSX = True
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
 
 
-# Расширения, которые читаются как текст
+# ─── Rich document extraction helpers ───────────────────────────
+
+
+def _extract_pdf_text(raw_bytes: bytes, char_limit: int = 12000) -> str:
+    """Extract text from a PDF using PyMuPDF."""
+    if not _HAS_PDF:
+        return "(PDF parsing unavailable — install pymupdf)"
+    try:
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        parts = []
+        for page in doc:
+            parts.append(page.get_text())
+        doc.close()
+        text = "\n".join(parts).strip()
+        if len(text) > char_limit:
+            text = text[:char_limit] + "\n\n... (PDF обрезан)"
+        return text or "(пустой PDF)"
+    except Exception as e:
+        return f"(ошибка чтения PDF: {e})"
+
+
+def _extract_docx_text(raw_bytes: bytes, char_limit: int = 12000) -> str:
+    """Extract text from a .docx file using python-docx."""
+    if not _HAS_DOCX:
+        return "(DOCX parsing unavailable — install python-docx)"
+    try:
+        buf = io.BytesIO(raw_bytes)
+        doc = docx.Document(buf)
+        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+        text = "\n".join(paragraphs)
+        if len(text) > char_limit:
+            text = text[:char_limit] + "\n\n... (DOCX обрезан)"
+        return text.strip() or "(пустой DOCX)"
+    except Exception as e:
+        return f"(ошибка чтения DOCX: {e})"
+
+
+def _extract_xlsx_text(raw_bytes: bytes, char_limit: int = 12000) -> str:
+    """Extract text from a .xlsx file using openpyxl."""
+    if not _HAS_XLSX:
+        return "(XLSX parsing unavailable — install openpyxl)"
+    try:
+        buf = io.BytesIO(raw_bytes)
+        wb = openpyxl.load_workbook(buf, read_only=True, data_only=True)
+        parts = []
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows = []
+            for row in ws.iter_rows(values_only=True):
+                vals = [str(c) for c in row if c is not None]
+                if vals:
+                    rows.append(" | ".join(vals))
+            if rows:
+                parts.append(f"[Лист: {sheet_name}]")
+                parts.extend(rows)
+        wb.close()
+        text = "\n".join(parts)
+        if len(text) > char_limit:
+            text = text[:char_limit] + "\n\n... (XLSX обрезан)"
+        return text.strip() or "(пустой XLSX)"
+    except Exception as e:
+        return f"(ошибка чтения XLSX: {e})"
+
+
+# ─── Расширения, которые читаются как текст
 TEXT_EXTENSIONS = {
     '.py', '.js', '.ts', '.jsx', '.tsx', '.html', '.css',
     '.json', '.yaml', '.yml', '.toml', '.md', '.txt', '.sh',
@@ -105,7 +189,7 @@ async def transcribe_voice(
                 url,
                 headers=headers,
                 files={"file": ("voice.ogg", raw_bytes, "audio/ogg")},
-                data={"model": model, "language": "ru"},
+                data={"model": model},
             )
 
         if response.status_code == 200:
@@ -159,6 +243,24 @@ async def read_document_content(bot: Bot, document: Document) -> tuple[str, str]
             b64 = base64.b64encode(raw).decode('utf-8')
             return 'video', b64
         return 'unsupported', f"видео слишком большое ({len(raw) / 1024 / 1024:.1f} MB)"
+
+    # PDF
+    if ext == '.pdf' or mime == 'application/pdf':
+        raw, _ = await download_as_base64(bot, document.file_id)
+        text = _extract_pdf_text(raw)
+        return 'text', text
+
+    # DOCX
+    if ext == '.docx' or mime == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+        raw, _ = await download_as_base64(bot, document.file_id)
+        text = _extract_docx_text(raw)
+        return 'text', text
+
+    # XLSX
+    if ext == '.xlsx' or mime == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
+        raw, _ = await download_as_base64(bot, document.file_id)
+        text = _extract_xlsx_text(raw)
+        return 'text', text
 
     # GIF (может прийти как document)
     if ext == '.gif' or mime == 'image/gif':
@@ -328,7 +430,7 @@ async def send_vision_request_stream(
 
 
 # ──────────────────────────────────────
-# Поиск провайдера для модальности
+# Двухфазная маршрутизация
 # ──────────────────────────────────────
 
 MODALITY_MAP = {
@@ -340,54 +442,87 @@ MODALITY_MAP = {
 }
 
 
-async def resolve_modality_provider(
-    session: AsyncSession, user_id: int, telegram_type: str
-) -> object | None:
+async def resolve_modality_endpoint(
+    session: AsyncSession, user_id: int, modality: str
+) -> "Model | None":
     """
-    Возвращает Model для заданного типа медиа, или None если не поддерживается.
-    telegram_type: 'photo', 'voice', 'animation', 'video', 'video_note', 'document'
-
-    Логика:
-    1. Основной провайдер → его active_model поддерживает модальность? → используем его
-    2. Нет → есть спец. модель (ModalityProvider)? → используем её
-    3. Нет → возвращаем None
+    Фаза 1: ищет узкий эндпоинт для модальности (ModalityEndpoint → Model).
+    Возвращает Model (с .provider, .model_name) или None.
     """
-    from database.models import User, Provider, Model, ModalityProvider
+    from database.models import ModalityEndpoint, Model
 
-    modality = MODALITY_MAP.get(telegram_type, telegram_type)
-
-    # 1. Пробуем active_model основного провайдера
     result = await session.execute(
-        select(Provider).where(
+        select(ModalityEndpoint).where(
+            ModalityEndpoint.user_id == user_id,
+            ModalityEndpoint.modality == modality,
+        )
+    )
+    me = result.scalar_one_or_none()
+    if me and me.model:
+        return me.model
+    return None
+
+
+async def get_main_chat_model(
+    session: AsyncSession, user_id: int
+) -> tuple["Provider", "Model"] | None:
+    """
+    Фаза 2: возвращает основного провайдера для чата (is_active + active_model).
+    Возвращает (Provider, Model) или None.
+    """
+    from database.models import User, Provider, Model
+    from sqlalchemy.orm import selectinload
+
+    # Сначала ищем собственного провайдера пользователя
+    result = await session.execute(
+        select(Provider)
+        .options(selectinload(Provider.active_model))
+        .where(
             Provider.user_id == user_id,
             Provider.is_active == True,
         )
     )
-    main_provider = result.scalar_one_or_none()
-
-    if main_provider and main_provider.active_model:
-        main_model = main_provider.active_model
-        supports = {
-            "photo": main_model.supports_vision,
-            "video": main_model.supports_vision,
-            "stt": main_model.supports_stt,
-            "tts": main_model.supports_tts,
-            "web_search": main_model.supports_web_search,
-        }
-        if supports.get(modality, False):
-            return main_model
-
-    # 2. Пробуем спец. модель (ModalityProvider)
+    provider = result.scalar_one_or_none()
+    if provider and provider.active_model:
+        return provider, provider.active_model
+    # Если нет — проверяем активный системный провайдер
     result = await session.execute(
-        select(ModalityProvider).where(
-            ModalityProvider.user_id == user_id,
-            ModalityProvider.modality == modality,
+        select(Provider)
+        .options(selectinload(Provider.active_model))
+        .where(
+            Provider.is_system == True,
+            Provider.is_active == True,
         )
     )
-    mp = result.scalar_one_or_none()
+    provider = result.scalar_one_or_none()
+    if provider and provider.active_model:
+        return provider, provider.active_model
+    return None
 
-    if mp and mp.model:
-        return mp.model
 
-    # 3. Не поддерживается
+async def check_main_provider_capability(
+    session: AsyncSession, user_id: int, modality: str
+) -> tuple["Provider", "Model"] | None:
+    """
+    Проверяет, может ли основной провайдер сам обработать модальность.
+    Для vision (photo/video) — всегда возвращает True если есть активная модель
+    (API сам ошибётся если не умеет).
+    Для остальных — проверяет флаги supports_*.
+    Возвращает (Provider, Model) или None.
+    """
+    main = await get_main_chat_model(session, user_id)
+    if not main:
+        return None
+    provider, model = main
+    # Vision: main provider always assumed capable — API will error if not
+    if modality in ("photo", "video"):
+        return provider, model
+    # Other modalities: check capability flags
+    capability_map = {
+        "stt": model.supports_stt,
+        "tts": model.supports_tts,
+        "web_search": model.supports_web_search,
+    }
+    if capability_map.get(modality, False):
+        return provider, model
     return None

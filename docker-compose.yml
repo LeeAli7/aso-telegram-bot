@@ -7,7 +7,7 @@ services:
       - BOT_TOKEN=${BOT_TOKEN}
       - OWNER_ID=${OWNER_ID}
       - ENCRYPTION_SECRET_KEY=${ENCRYPTION_SECRET_KEY}
-      - GROUP_TARGET_NAMES=${GROUP_TARGET_NAMES:-jack,ken}
+      - GROUP_TARGET_NAMES=${GROUP_TARGET_NAMES:-bot,bot}
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs

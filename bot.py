@@ -13,6 +13,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, get_encryption_key, ensure_workspaces_dir, REDIS_ENABLED
 from database.engine import init_db, dispose_db
+from database.session import async_session as db_async_session
 from middlewares.db import DbSessionMiddleware
 from handlers.common import router as common_router
 from handlers.providers import router as providers_router
@@ -74,6 +75,28 @@ async def main():
 
     await init_db()
     logger.info("База данных инициализирована")
+
+    # Миграция: добавляем новые колонки для существующей БД
+    async with db_async_session() as mig_session:
+        from sqlalchemy import text as sa_text
+        for stmt in [
+            "ALTER TABLE providers ADD COLUMN is_system BOOLEAN DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN fake_name VARCHAR(64)",
+            "ALTER TABLE models ADD COLUMN system_prompt_hidden TEXT",
+            "ALTER TABLE models ADD COLUMN is_system BOOLEAN DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN safe_thinking BOOLEAN DEFAULT 0",
+        ]:
+            try:
+                await mig_session.execute(sa_text(stmt))
+                await mig_session.commit()
+            except Exception:
+                await mig_session.rollback()  # колонка уже существует
+
+    # Создаём системного провайдера Aso Command
+    from services.system_provider import ensure_system_provider
+    async with db_async_session() as session:
+        await ensure_system_provider(session)
+    logger.info("Системный провайдер готов")
 
     # Redis (опционально) — выбор storage для FSM
     if REDIS_ENABLED:

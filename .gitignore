@@ -1,9 +1,14 @@
 # Environment
 .env
+.env.*
 .crypto_key
+
+# Virtual environment
 .venv/
+venv/
 
 # Database
+data/
 bot.db
 bot.db-shm
 bot.db-wal
@@ -11,11 +16,14 @@ bot.db-wal
 # Cache
 __pycache__/
 *.pyc
+*.pyo
 .pytest_cache/
 
 # IDE
 .idea/
 .vscode/
+*.swp
+*.swo
 
 # Bot runtime
 bot.log
@@ -26,13 +34,17 @@ logs/
 workspaces/
 
 # Temporary files
-(3
-nul
 user_pasted_clipboard*.txt
 _patch_*.py
 test_nest.ps1
 README_NEW.md
-CLAUDE.md
 
 # System
 .claude/
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.egg-info/
+dist/
+build/

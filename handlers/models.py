@@ -11,10 +11,10 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardRemove
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete as sql_delete
 
-from database.models import User, Provider, Model
+from database.models import User, Provider, Model, ModalityEndpoint
 from keyboards.menus import (
     main_menu, models_list_inline, model_actions_inline,
-    model_capabilities_inline, cancel_menu,
+    model_edit_inline, model_capabilities_inline, cancel_menu, back_menu,
 )
 from handlers.common import get_or_create_user, _get_user_lang
 from services.translations import tr
@@ -27,6 +27,10 @@ class AddModelFSM(StatesGroup):
     model_name = State()
     temperature = State()
     context_length = State()
+
+
+class EditModelFSM(StatesGroup):
+    waiting_field = State()  # какое поле редактируем
 
 
 # ──────────────────────────────────────
@@ -45,7 +49,7 @@ async def models_list(callback: CallbackQuery, session: AsyncSession):
     provider_result = await session.execute(
         select(Provider).where(
             Provider.id == provider_id,
-            Provider.user_id == user.id,
+            (Provider.user_id == user.id) | (Provider.is_system == True),
         )
     )
     provider = provider_result.scalar_one_or_none()
@@ -56,15 +60,24 @@ async def models_list(callback: CallbackQuery, session: AsyncSession):
     models_result = await session.execute(
         select(Model).where(
             Model.provider_id == provider_id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         ).order_by(Model.is_default.desc(), Model.id)
     )
     models = models_result.scalars().all()
 
+    # Filter out models used only as multimodal endpoints
+    me_result = await session.execute(
+        select(ModalityEndpoint.model_id).where(
+            ModalityEndpoint.user_id == user.id,
+        )
+    )
+    modality_model_ids = {row[0] for row in me_result.fetchall()}
+    models = [m for m in models if m.id not in modality_model_ids or m.is_default]
+
     await callback.message.edit_text(
         tr(lang, "models_title").format(name=provider.name),
         parse_mode="HTML",
-        reply_markup=models_list_inline(models, provider_id, lang),
+        reply_markup=models_list_inline(models, provider_id, lang, is_system=provider.is_system, active_model_id=provider.active_model_id),
     )
 
 
@@ -80,6 +93,15 @@ async def model_add_start(callback: CallbackQuery, state: FSMContext, session: A
 
     user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
     lang = user.language or "ru"
+
+    # Блокируем добавление моделей к системному провайдеру
+    provider_result = await session.execute(
+        select(Provider).where(Provider.id == provider_id)
+    )
+    provider = provider_result.scalar_one_or_none()
+    if provider and provider.is_system:
+        await callback.message.edit_text(tr(lang, "models_no_add_system"))
+        return
 
     await state.set_state(AddModelFSM.model_name)
     await state.update_data(provider_id=provider_id, lang=lang)
@@ -170,9 +192,12 @@ async def model_add_context_length(message: Message, state: FSMContext, session:
 
     await state.clear()
 
-    # Возвращаемся к списку моделей — убираем cancel_menu
+    # Return to model list after creation
     provider_result = await session.execute(
-        select(Provider).where(Provider.id == provider_id)
+        select(Provider).where(
+            Provider.id == provider_id,
+            (Provider.user_id == user.id) | (Provider.is_system == True),
+        )
     )
     provider = provider_result.scalar_one_or_none()
 
@@ -186,14 +211,22 @@ async def model_add_context_length(message: Message, state: FSMContext, session:
     models_result = await session.execute(
         select(Model).where(
             Model.provider_id == provider_id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         ).order_by(Model.is_default.desc(), Model.id)
     )
     models = models_result.scalars().all()
+    # Filter out multimodal-only models
+    me_result = await session.execute(
+        select(ModalityEndpoint.model_id).where(
+            ModalityEndpoint.user_id == user.id,
+        )
+    )
+    modality_ids = {row[0] for row in me_result.fetchall()}
+    models = [m for m in models if m.id not in modality_ids or m.is_default]
     await message.answer(
         tr(lang, "models_title").format(name=provider.name if provider else "?"),
         parse_mode="HTML",
-        reply_markup=models_list_inline(models, provider_id, lang),
+        reply_markup=models_list_inline(models, provider_id, lang, is_system=provider.is_system if provider else False, active_model_id=provider.active_model_id if provider else None),
     )
 
 
@@ -203,7 +236,7 @@ async def model_add_context_length(message: Message, state: FSMContext, session:
 
 
 @router.callback_query(F.data.startswith("model_action:"))
-async def model_action(callback: CallbackQuery, session: AsyncSession):
+async def model_action(callback: CallbackQuery, session: AsyncSession, state: FSMContext):
     await callback.answer()
     _, model_id, action = callback.data.split(":", 2)
     model_id = int(model_id)
@@ -214,7 +247,7 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
     model_result = await session.execute(
         select(Model).where(
             Model.id == model_id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         )
     )
     model = model_result.scalar_one_or_none()
@@ -227,7 +260,7 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
         await session.execute(
             Model.__table__.update().where(
                 Model.provider_id == model.provider_id,
-                Model.user_id == user.id,
+                (Model.user_id == user.id) | (Model.is_system == True),
             ).values(is_default=False)
         )
         model.is_default = True
@@ -242,7 +275,7 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
         await session.commit()
 
         await callback.message.edit_text(
-            tr(lang, "models_default_set").format(name=model.model_name),
+            tr(lang, "models_default_set").format(name=model.display_name),
             parse_mode="HTML",
         )
         await callback.message.answer(
@@ -250,6 +283,9 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
             reply_markup=main_menu(lang),
         )
     elif action == "delete":
+        if model.is_system:
+            await callback.answer(tr(lang, "models_no_delete_system"), show_alert=True)
+            return
         pid = model.provider_id
         await session.execute(
             sql_delete(Model).where(Model.id == model_id)
@@ -257,7 +293,7 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
         await session.commit()
 
         await callback.message.edit_text(
-            tr(lang, "models_deleted").format(name=model.model_name),
+            tr(lang, "models_deleted").format(name=model.display_name),
             parse_mode="HTML",
         )
         await callback.message.answer(
@@ -266,15 +302,23 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
         )
     elif action == "caps":
         await callback.message.edit_text(
-            tr(lang, "models_caps_title").format(name=model.model_name),
+            tr(lang, "models_caps_title").format(name=model.display_name),
             parse_mode="HTML",
             reply_markup=model_capabilities_inline(model, lang),
         )
+    elif action == "edit":
+        await callback.message.edit_text(
+            f"<b>{model.display_name}</b>\n\n"
+            f"{tr(lang, 'models_edit')}:",
+            parse_mode="HTML",
+            reply_markup=model_edit_inline(model, lang),
+        )
     elif action == "info":
         await callback.message.edit_text(
-            f"<b>{model.model_name}</b>\n"
+            f"<b>{model.display_name}</b>\n"
             f"{tr(lang, 'models_field_temperature')}: {model.temperature}\n"
             f"{tr(lang, 'models_field_context')}: {model.context_length}\n"
+            f"{tr(lang, 'models_field_prompt')}: {model.system_prompt or '—'}\n"
             f"{tr(lang, 'models_field_default')}: {'да' if model.is_default else '—'}\n"
             f"V: {model.supports_vision} | "
             f"STT: {model.supports_stt} | "
@@ -283,6 +327,100 @@ async def model_action(callback: CallbackQuery, session: AsyncSession):
             parse_mode="HTML",
             reply_markup=model_actions_inline(model, lang),
         )
+    elif action in ("edit_temp", "edit_ctx", "edit_prompt"):
+        _field_map = {
+            "edit_temp": ("temperature", tr(lang, "models_edit_temp_title")),
+            "edit_ctx": ("context_length", tr(lang, "models_edit_ctx_title")),
+            "edit_prompt": ("system_prompt", tr(lang, "models_edit_prompt_title")),
+        }
+        field, title = _field_map[action]
+        await state.update_data(
+            edit_model_id=model.id,
+            edit_field=field,
+            edit_model_name=model.display_name,
+        )
+        await state.set_state(EditModelFSM.waiting_field)
+        await callback.message.edit_text(
+            title,
+            parse_mode="HTML",
+        )
+        await callback.message.answer(
+            tr(lang, "cancel"),
+            reply_markup=back_menu(lang),
+        )
+
+
+# ──────────────────────────────────────
+# Редактирование полей модели
+# ──────────────────────────────────────
+
+
+@router.message(EditModelFSM.waiting_field)
+async def model_edit_field(message: Message, state: FSMContext, session: AsyncSession):
+    data = await state.get_data()
+    field = data.get("edit_field")
+    model_id = data.get("edit_model_id")
+    model_name = data.get("edit_model_name", "?")
+
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    if not user:
+        await state.clear()
+        return
+    lang = user.language or "ru"
+
+    if field in ("temperature",):
+        try:
+            val = float(message.text.strip().replace(",", "."))
+            if val < 0 or val > 2:
+                raise ValueError
+        except ValueError:
+            await message.answer(tr(lang, "models_err_temperature"))
+            return
+    elif field in ("context_length",):
+        try:
+            val = int(message.text.strip())
+            if val < 1 or val > 200:
+                raise ValueError
+        except ValueError:
+            await message.answer(tr(lang, "models_err_context"))
+            return
+    elif field == "system_prompt":
+        text = message.text.strip()
+        val = None if text == "-" else text
+
+    result = await session.execute(
+        select(Model).where(Model.id == model_id)
+    )
+    model = result.scalar_one_or_none()
+    if not model:
+        await message.answer(tr(lang, "models_not_found"))
+        await state.clear()
+        return
+
+    setattr(model, field, val)
+    await session.commit()
+
+    await state.clear()
+
+    await message.answer(
+        f" <b>{model_name}</b>: "
+        f"{tr(lang, f'models_field_{field}')} = <code>{val}</code>",
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await message.answer(
+        f"<b>{model.display_name}</b>\n"
+        f"{tr(lang, 'models_field_temperature')}: {model.temperature}\n"
+        f"{tr(lang, 'models_field_context')}: {model.context_length}\n"
+        f"{tr(lang, 'models_field_prompt')}: {model.system_prompt or '—'}\n"
+        f"{tr(lang, 'models_field_default')}: {'да' if model.is_default else '—'}\n"
+        f"V: {model.supports_vision} | "
+        f"STT: {model.supports_stt} | "
+        f"TTS: {model.supports_tts} | "
+        f"D: {model.supports_documents}",
+        parse_mode="HTML",
+        reply_markup=model_actions_inline(model, lang),
+    )
 
 
 # ──────────────────────────────────────
@@ -301,7 +439,7 @@ async def model_toggle_cap(callback: CallbackQuery, session: AsyncSession):
     model_result = await session.execute(
         select(Model).where(
             Model.id == int(model_id),
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         )
     )
     model = model_result.scalar_one_or_none()
@@ -323,7 +461,7 @@ async def model_toggle_cap(callback: CallbackQuery, session: AsyncSession):
         await session.commit()
 
     await callback.message.edit_text(
-        tr(lang, "models_caps_title").format(name=model.model_name),
+        tr(lang, "models_caps_title").format(name=model.display_name),
         parse_mode="HTML",
         reply_markup=model_capabilities_inline(model, lang),
     )

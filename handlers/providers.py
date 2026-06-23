@@ -3,8 +3,9 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete as sql_delete
+from sqlalchemy.orm import selectinload
 
-from database.models import User, Provider, Message as DbMessage
+from database.models import User, Provider, Model, ModalityEndpoint, Message as DbMessage
 from keyboards.menus import (
     main_menu, providers_menu, back_menu,
     providers_list_inline, provider_actions_inline,
@@ -142,9 +143,26 @@ async def list_providers(message: Message, session: AsyncSession):
     lang = _get_user_lang(user)
 
     result = await session.execute(
-        select(Provider).where(Provider.user_id == user.id)
+        select(Provider)
+        .options(selectinload(Provider.models))
+        .where(
+            (Provider.user_id == user.id) | (Provider.is_system == True)
+        )
     )
     providers = result.scalars().all()
+    # Sort: user providers first, then system
+    providers.sort(key=lambda p: (0 if not p.is_system else 1))
+
+    # Filter: exclude providers whose ALL models are multimodal-only
+    me_result = await session.execute(
+        select(ModalityEndpoint.model_id).where(
+            ModalityEndpoint.user_id == user.id
+        )
+    )
+    modality_model_ids = {row[0] for row in me_result.fetchall()}
+    providers = [p for p in providers if any(
+        m.id not in modality_model_ids for m in (p.models or [])
+    )]
 
     if not providers:
         await message.answer(
@@ -170,21 +188,26 @@ async def manage_provider(callback: CallbackQuery, session: AsyncSession):
         await callback.answer(tr("ru", "providers_not_found"), show_alert=True)
         return
 
-    # Get user language
-    user_result = await session.execute(select(User).where(User.id == provider.user_id))
-    provider_user = user_result.scalar_one_or_none()
-    lang = _get_user_lang(provider_user)
+    lang = _get_user_lang(None)
+    if provider.user_id:
+        user_result = await session.execute(select(User).where(User.id == provider.user_id))
+        provider_user = user_result.scalar_one_or_none()
+        lang = _get_user_lang(provider_user)
 
     status = tr(lang, "providers_status_active") if provider.is_active else tr(lang, "providers_status_inactive")
     text = (
         f"<b>{provider.name}</b>\n"
         + tr(lang, "providers_detail").format(status=status)
     )
-    text += f"\nURL: <code>{provider.base_url}</code>"
+    if not provider.is_system:
+        text += f"\nURL: <code>{provider.base_url}</code>"
+
+    if provider.is_system:
+        text += f"\n\n<i>{tr(lang, 'system_restricted')}</i>"
 
     await callback.message.edit_text(
         text,
-        reply_markup=provider_actions_inline(provider_id, lang=lang),
+        reply_markup=provider_actions_inline(provider_id, lang=lang, is_system=provider.is_system),
         parse_mode="HTML"
     )
     await callback.answer()
@@ -209,9 +232,25 @@ async def _show_switch_providers(message: Message, session: AsyncSession):
     lang = _get_user_lang(user)
 
     result = await session.execute(
-        select(Provider).where(Provider.user_id == user.id)
+        select(Provider)
+        .options(selectinload(Provider.models))
+        .where(
+            (Provider.user_id == user.id) | (Provider.is_system == True)
+        )
     )
     providers = result.scalars().all()
+    providers.sort(key=lambda p: (0 if not p.is_system else 1))
+
+    # Filter: exclude providers whose ALL models are multimodal-only
+    me_result = await session.execute(
+        select(ModalityEndpoint.model_id).where(
+            ModalityEndpoint.user_id == user.id
+        )
+    )
+    modality_model_ids = {row[0] for row in me_result.fetchall()}
+    providers = [p for p in providers if any(
+        m.id not in modality_model_ids for m in (p.models or [])
+    )]
 
     if not providers:
         await message.answer(tr(lang, "providers_empty_short"))
@@ -227,25 +266,24 @@ async def _show_switch_providers(message: Message, session: AsyncSession):
 async def switch_provider(callback: CallbackQuery, session: AsyncSession):
     provider_id = int(callback.data.split(":")[1])
 
-    result = await session.execute(select(Provider).where(Provider.id == provider_id))
-    provider = result.scalar_one_or_none()
+    # Берём юзера из колбэка, а не из provider.user_id
+    user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
+    lang = _get_user_lang(user)
 
+    provider = await session.get(Provider, provider_id)
     if not provider:
-        await callback.answer(tr("ru", "providers_not_found"), show_alert=True)
+        await callback.answer(tr(lang, "providers_not_found"), show_alert=True)
         return
 
-    # Get user language
-    user_result = await session.execute(select(User).where(User.id == provider.user_id))
-    provider_user = user_result.scalar_one_or_none()
-    lang = _get_user_lang(provider_user)
-
-    # Снимаем флаг у всех провайдеров пользователя
-    all_result = await session.execute(
-        select(Provider).where(Provider.user_id == provider.user_id)
+    # Деактивируем ВСЕ провайдеры пользователя (не трогаем системный)
+    user_providers = await session.execute(
+        select(Provider).where(Provider.user_id == user.id)
     )
-    for p in all_result.scalars().all():
-        p.is_active = (p.id == provider_id)
+    for p in user_providers.scalars().all():
+        p.is_active = False
 
+    # Активируем выбранный
+    provider.is_active = True
     await session.commit()
 
     await callback.message.edit_text(
@@ -263,9 +301,15 @@ async def switch_provider(callback: CallbackQuery, session: AsyncSession):
 async def delete_provider_confirm(callback: CallbackQuery, session: AsyncSession):
     provider_id = int(callback.data.split(":")[1])
     
-    # Get lang from provider's user
     result = await session.execute(select(Provider).where(Provider.id == provider_id))
     prov = result.scalar_one_or_none()
+    
+    if prov and prov.is_system:
+        # Определяем язык из того, кто вызвал колбэк
+        cb_user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
+        await callback.answer(tr(cb_user, "system_cannot_delete"), show_alert=True)
+        return
+
     if prov:
         user_result = await session.execute(select(User).where(User.id == prov.user_id))
         prov_user = user_result.scalar_one_or_none()
@@ -340,6 +384,15 @@ async def delete_provider_execute(callback: CallbackQuery, session: AsyncSession
 @router.callback_query(F.data.startswith("edit:"))
 async def edit_provider_start(callback: CallbackQuery, session: AsyncSession):
     provider_id = int(callback.data.split(":")[1])
+    
+    # Проверяем, не системный ли
+    prov_result = await session.execute(select(Provider).where(Provider.id == provider_id))
+    prov = prov_result.scalar_one_or_none()
+    if prov and prov.is_system:
+        user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
+        await callback.answer(tr(user, "system_cannot_edit"), show_alert=True)
+        return
+    
     result = await session.execute(select(User).where(User.telegram_id == callback.from_user.id))
     user = result.scalar_one_or_none()
     lang = _get_user_lang(user)

@@ -8,6 +8,24 @@ _file_id_map: dict[int, str] = {}
 _file_id_counter = 0
 
 
+# ─── Modality capability filter ────────────────────────────────
+_MODALITY_CAP_MAP = {
+    "photo": "supports_vision",
+    "video": "supports_vision",
+    "stt": "supports_stt",
+    "tts": "supports_tts",
+    "web_search": "supports_web_search",
+}
+
+
+def _model_supports_modality(m, modality: str) -> bool:
+    """Check if model has the capability flag for the given modality."""
+    field = _MODALITY_CAP_MAP.get(modality)
+    if field:
+        return bool(getattr(m, field, False))
+    return True  # unknown modality — show anyway
+
+
 def _register_file_id(fname: str) -> int:
     global _file_id_counter
     _file_id_counter += 1
@@ -28,8 +46,8 @@ def _cleanup_old_ids():
 def language_menu(lang: str = "ru", show_back: bool = True) -> ReplyKeyboardMarkup:
     """Language selection as ReplyKeyboard with flags."""
     kb = [
-        [KeyboardButton(text="🇷🇺 Русский")],
-        [KeyboardButton(text="🇬🇧 English")],
+        [KeyboardButton(text="Русский")],
+        [KeyboardButton(text="English")],
     ]
     if show_back:
         kb.append([KeyboardButton(text=tr(lang, "back_to_settings"))])
@@ -138,25 +156,33 @@ def multimodal_choice_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
 
 
 
-def multimodal_modality_inline(providers: list, modality: str, current_provider_id: int | None, current_model_name: str | None, lang: str = "ru") -> InlineKeyboardMarkup:
-    """Inline provider selection for a modality (no add/back — those are in ReplyKeyboard)."""
+def multimodal_modality_inline(providers: list, modality: str, current_model_id: int | None, lang: str = "ru") -> InlineKeyboardMarkup:
+    """Inline provider selection for a modality."""
     kb = []
+    has_active = False
     for p in providers:
-        prefix = "• " if p.id == current_provider_id else ""
-        model_suffix = f" | {current_model_name}" if p.id == current_provider_id and current_model_name else ""
-        label = f"{prefix}{p.name}{model_suffix}"
+        # Count only models that support this modality
+        relevant = [m for m in (p.models or []) if _model_supports_modality(m, modality)]
+        model_count = len(relevant)
+        is_active = any(m.id == current_model_id for m in relevant)
+        if is_active:
+            has_active = True
+        prefix = "• " if is_active else ""
+        label = f"{prefix}{p.name} ({model_count} мод.)" if model_count else f"{prefix}{p.name}"
         kb.append([InlineKeyboardButton(text=label, callback_data=f"mm_show_models:{modality}:{p.id}")])
-    if current_provider_id:
+    if has_active:
         kb.append([InlineKeyboardButton(text=tr(lang, "multimodal_reset"), callback_data=f"mm_reset:{modality}")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 def multimodal_models_inline(models: list, modality: str, provider_id: int, current_model_id: int | None, lang: str = "ru") -> InlineKeyboardMarkup:
-    """Model list for choosing under a modality."""
+    """Model list for choosing under a modality. Filters by capability."""
     kb = []
     for m in models:
+        if not _model_supports_modality(m, modality):
+            continue
         prefix = "• " if m.id == current_model_id else ""
-        label = f"{prefix}{m.model_name}"
+        label = f"{prefix}{m.display_name}"
         caps = []
         if m.supports_vision:
             caps.append("V")
@@ -171,11 +197,12 @@ def multimodal_models_inline(models: list, modality: str, provider_id: int, curr
         if caps:
             label += " [" + " ".join(caps) + "]"
         kb.append([InlineKeyboardButton(text=label, callback_data=f"mm_set_model:{modality}:{m.id}")])
+    kb.append([InlineKeyboardButton(text=f"{tr(lang, 'back')}", callback_data=f"mm_back_to_providers:{modality}")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 def mm_provider_actions(lang: str = "ru") -> ReplyKeyboardMarkup:
-    """ReplyKeyboard for provider selection level: Add + Back."""
+    """ReplyKeyboard when viewing providers: Add provider + Back."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=tr(lang, "providers_add"))],
@@ -187,7 +214,7 @@ def mm_provider_actions(lang: str = "ru") -> ReplyKeyboardMarkup:
 
 
 def mm_model_actions(lang: str = "ru") -> ReplyKeyboardMarkup:
-    """ReplyKeyboard for model selection level: Add + Back."""
+    """ReplyKeyboard when viewing models: Add model + Back."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=tr(lang, "models_add"))],
@@ -198,18 +225,25 @@ def mm_model_actions(lang: str = "ru") -> ReplyKeyboardMarkup:
     )
 
 
+# (mm_model_actions removed — replaced by direct model name input)
+
+
 # ---------------------------------------------------------------
 # Model management keyboards
 # ---------------------------------------------------------------
 
 
-def models_list_inline(models: list, provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
-    """Provider model list (inline)."""
+def models_list_inline(models: list, provider_id: int, lang: str = "ru", is_system: bool = False, active_model_id: int | None = None) -> InlineKeyboardMarkup:
+    """Provider model list (inline). Filters out multimodal-only models (context_length=0)."""
     kb = []
     for m in models:
-        prefix = "* " if m.is_default else ""
-        label = f"{prefix}{m.model_name}"
-        if m.is_default:
+        # Skip multimodal-only models (added via multimodal settings)
+        if m.context_length == 0 and not m.is_default:
+            continue
+        is_active = m.id == active_model_id
+        prefix = "* " if is_active else ""
+        label = f"{prefix}{m.display_name}"
+        if is_active:
             label += f" ({tr(lang, 'models_default_label')})"
         caps = []
         if m.supports_vision:
@@ -225,7 +259,8 @@ def models_list_inline(models: list, provider_id: int, lang: str = "ru") -> Inli
         if caps:
             label += " [" + " ".join(caps) + "]"
         kb.append([InlineKeyboardButton(text=label, callback_data=f"model_action:{m.id}:info")])
-    kb.append([InlineKeyboardButton(text=tr(lang, "models_add"), callback_data=f"model_add:{provider_id}")])
+    if not is_system:
+        kb.append([InlineKeyboardButton(text=tr(lang, "models_add"), callback_data=f"model_add:{provider_id}")])
     kb.append([InlineKeyboardButton(text=tr(lang, "back"), callback_data=f"models_back_providers:{provider_id}")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -238,8 +273,20 @@ def model_actions_inline(model, lang: str = "ru") -> InlineKeyboardMarkup:
     kb = [
         [InlineKeyboardButton(text=default_text, callback_data=f"model_action:{model.id}:set_default")],
         [InlineKeyboardButton(text=tr(lang, "models_caps"), callback_data=f"model_action:{model.id}:caps")],
+        [InlineKeyboardButton(text=tr(lang, "models_edit"), callback_data=f"model_action:{model.id}:edit")],
         [InlineKeyboardButton(text=tr(lang, "models_delete"), callback_data=f"model_action:{model.id}:delete")],
         [InlineKeyboardButton(text=tr(lang, "back"), callback_data=f"models_list:{model.provider_id}")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def model_edit_inline(model, lang: str = "ru") -> InlineKeyboardMarkup:
+    """Model editing options (separate from main actions)."""
+    kb = [
+        [InlineKeyboardButton(text=tr(lang, "models_field_temperature"), callback_data=f"model_action:{model.id}:edit_temp")],
+        [InlineKeyboardButton(text=tr(lang, "models_field_context"), callback_data=f"model_action:{model.id}:edit_ctx")],
+        [InlineKeyboardButton(text=tr(lang, "models_field_prompt"), callback_data=f"model_action:{model.id}:edit_prompt")],
+        [InlineKeyboardButton(text=tr(lang, "back"), callback_data=f"model_action:{model.id}:info")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -247,7 +294,7 @@ def model_actions_inline(model, lang: str = "ru") -> InlineKeyboardMarkup:
 def model_capabilities_inline(model, lang: str = "ru") -> InlineKeyboardMarkup:
     """Model capability toggles."""
     def cap_btn(label: str, field: str, enabled: bool):
-        text = f"{'✓' if enabled else '○'} {label}"
+        text = f"{'' if enabled else ''} {label}"
         return InlineKeyboardButton(text=text, callback_data=f"model_cap:{model.id}:{field}")
 
     kb = [
@@ -261,13 +308,16 @@ def model_capabilities_inline(model, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
-def chat_models_switch_inline(models: list, provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
-    """Model list for switching in chat (no Add, with Back to chat)."""
+def chat_models_switch_inline(models: list, provider_id: int, lang: str = "ru", active_model_id: int | None = None) -> InlineKeyboardMarkup:
+    """Model list for switching in chat. Filters out multimodal-only models."""
     kb = []
     for m in models:
-        prefix = "* " if m.is_default else ""
-        label = f"{prefix}{m.model_name}"
-        if m.is_default:
+        if m.context_length == 0 and not m.is_default:
+            continue
+        is_active = m.id == active_model_id
+        prefix = "* " if is_active else ""
+        label = f"{prefix}{m.display_name}"
+        if is_active:
             label += f" ({tr(lang, 'models_default_label')})"
         kb.append([InlineKeyboardButton(text=label, callback_data=f"chat_switch_model:{m.id}")])
     kb.append([InlineKeyboardButton(text=tr(lang, "back"), callback_data="chat_back_from_models")])
@@ -309,8 +359,11 @@ def cancel_menu(lang: str = "ru") -> ReplyKeyboardMarkup:
 
 def providers_list_inline(providers: list, action: str, lang: str = "ru") -> InlineKeyboardMarkup:
     buttons = []
+    # Точка на системном провайдере — только если у юзера нет своего активного
+    has_user_active = any(not p.is_system and p.is_active for p in providers)
     for p in providers:
-        active_mark = "• " if p.is_active else ""
+        show_active = p.is_active and (not p.is_system or not has_user_active)
+        active_mark = "• " if show_active else ""
         buttons.append([
             InlineKeyboardButton(
                 text=f"{active_mark}{p.name}",
@@ -323,26 +376,17 @@ def providers_list_inline(providers: list, action: str, lang: str = "ru") -> Inl
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def provider_actions_inline(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=tr(lang, "providers_activate"), callback_data=f"switch:{provider_id}"),
-            ],
-            [
-                InlineKeyboardButton(text=tr(lang, "providers_edit_btn"), callback_data=f"edit:{provider_id}"),
-            ],
-            [
-                InlineKeyboardButton(text=tr(lang, "models_list"), callback_data=f"models_list:{provider_id}"),
-            ],
-            [
-                InlineKeyboardButton(text=tr(lang, "providers_delete_btn"), callback_data=f"delete:{provider_id}"),
-            ],
-            [
-                InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data="providers_back"),
-            ],
-        ]
-    )
+def provider_actions_inline(provider_id: int, lang: str = "ru", is_system: bool = False) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text=tr(lang, "providers_activate"), callback_data=f"switch:{provider_id}")],
+    ]
+    if not is_system:
+        buttons.append([InlineKeyboardButton(text=tr(lang, "providers_edit_btn"), callback_data=f"edit:{provider_id}")])
+    buttons.append([InlineKeyboardButton(text=tr(lang, "models_list"), callback_data=f"models_list:{provider_id}")])
+    if not is_system:
+        buttons.append([InlineKeyboardButton(text=tr(lang, "providers_delete_btn"), callback_data=f"delete:{provider_id}")])
+    buttons.append([InlineKeyboardButton(text=tr(lang, "providers_back"), callback_data="providers_back")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def edit_provider_menu(provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
@@ -397,22 +441,22 @@ def sessions_list_inline(sessions: list, active_id: int | None, page: int = 1, t
             display_name = tr(lang, "session_name_default")
         kb.append([
             InlineKeyboardButton(text=f"{active_mark}{display_name}", callback_data=f"session_switch:{s.id}:{page}"),
-            InlineKeyboardButton(text="✏️", callback_data=f"session_rename:{s.id}"),
-            InlineKeyboardButton(text="🗑️", callback_data=f"session_delete:{s.id}"),
+            InlineKeyboardButton(text="", callback_data=f"session_rename:{s.id}"),
+            InlineKeyboardButton(text="", callback_data=f"session_delete:{s.id}"),
         ])
     # Пагинация
     nav_row = []
     if page > 1:
-        nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"session_page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text="", callback_data=f"session_page:{page - 1}"))
     nav_row.append(InlineKeyboardButton(text=f"{page}/{total_pages}", callback_data="session_noop"))
     if page < total_pages:
-        nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"session_page:{page + 1}"))
+        nav_row.append(InlineKeyboardButton(text="", callback_data=f"session_page:{page + 1}"))
     if nav_row:
         kb.append(nav_row)
     # Нижняя строка: новая сессия, назад
     kb.append([
-        InlineKeyboardButton(text=f"➕ {tr(lang, 'session_new').strip()}", callback_data="session_new"),
-        InlineKeyboardButton(text=f"🔙 {tr(lang, 'back').strip()}", callback_data="session_back"),
+        InlineKeyboardButton(text=f" {tr(lang, 'session_new').strip()}", callback_data="session_new"),
+        InlineKeyboardButton(text=f" {tr(lang, 'back').strip()}", callback_data="session_back"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -420,8 +464,8 @@ def sessions_list_inline(sessions: list, active_id: int | None, page: int = 1, t
 def session_delete_confirm_inline(session_id: int, page: int, lang: str = "ru") -> InlineKeyboardMarkup:
     """Инлайн-клавиатура подтверждения удаления сессии."""
     kb = [
-        [InlineKeyboardButton(text=f"✅ {tr(lang, 'session_delete_yes')}", callback_data=f"session_confirm_delete:yes:{session_id}:{page}")],
-        [InlineKeyboardButton(text=f"❌ {tr(lang, 'session_delete_no')}", callback_data=f"session_confirm_delete:no:{session_id}:{page}")],
+        [InlineKeyboardButton(text=f" {tr(lang, 'session_delete_yes')}", callback_data=f"session_confirm_delete:yes:{session_id}:{page}")],
+        [InlineKeyboardButton(text=f" {tr(lang, 'session_delete_no')}", callback_data=f"session_confirm_delete:no:{session_id}:{page}")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -476,7 +520,7 @@ def compare_providers_inline(providers: list, selected_ids: set[int], lang: str 
 def compare_models_inline(models: list, provider_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     kb = []
     for m in models:
-        label = m.model_name
+        label = m.display_name
         if m.is_default:
             label += f" ({tr(lang, 'models_default_label')})"
         kb.append([InlineKeyboardButton(text=label, callback_data=f"comp_model:{provider_id}:{m.id}")])

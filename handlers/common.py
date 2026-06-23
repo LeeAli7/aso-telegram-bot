@@ -1,6 +1,6 @@
 import time
 from aiogram import Router, F
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, LabeledPrice, PreCheckoutQuery
 from aiogram.filters import StateFilter, CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,7 +34,8 @@ async def get_or_create_user(
 ) -> User:
     cached = _cached_user(telegram_id)
     if cached is not None:
-        return cached
+        # Merge в текущую сессию — иначе изменения не отслеживаются
+        return await session.merge(cached)
 
     result = await session.execute(select(User).where(User.telegram_id == telegram_id))
     user = result.scalar_one_or_none()
@@ -51,6 +52,11 @@ async def get_or_create_user(
 
 def is_reasoning_enabled(user: User) -> bool:
     return user.show_reasoning
+
+
+def is_savereasoning_enabled(user: User) -> bool:
+    """Сохранять ли размышления модели в тексте ответа (вместо удаления после показа)."""
+    return user.safe_thinking
 
 
 def _get_user_lang(user: User | None) -> str:
@@ -119,12 +125,12 @@ async def cmd_multimodal_settings(message: Message, session: AsyncSession):
     )
 
 
-@router.message(StateFilter(None), F.text == "🇷🇺 Русский")
+@router.message(StateFilter(None), F.text == "Русский")
 async def set_lang_ru(message: Message, session: AsyncSession, state: FSMContext):
     await _set_language_from_menu(message, session, "ru", state)
 
 
-@router.message(StateFilter(None), F.text == "🇬🇧 English")
+@router.message(StateFilter(None), F.text == "English")
 async def set_lang_en(message: Message, session: AsyncSession, state: FSMContext):
     await _set_language_from_menu(message, session, "en", state)
 
@@ -205,7 +211,8 @@ async def set_language(callback: CallbackQuery, session: AsyncSession):
 
 
 def _help_text(lang: str) -> str:
-    return tr(lang, "help_text")
+    from config import BOT_NAME
+    return tr(lang, "help_text").format(bot_name=BOT_NAME)
 
 
 @router.message(Command("help"))
@@ -228,17 +235,133 @@ async def help_button(message: Message, session: AsyncSession):
 async def cmd_reasoning(message: Message, session: AsyncSession):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     user.show_reasoning = not user.show_reasoning
+    session.add(user)
     await session.commit()
+    _invalidate_user_cache(message.from_user.id)
 
-    state = "<b>включены</b>" if user.show_reasoning else "<b>выключены</b>"
-    await message.answer(
-        f"Мысли модели {state}.\n\n"
-        f"{'Теперь ты будешь видеть, как модель размышляет.' if user.show_reasoning else 'Модель будет отвечать без показа процесса размышлений.'}",
-        parse_mode="HTML",
+    lang = _get_user_lang(user)
+    if user.show_reasoning:
+        await message.answer(tr(lang, "reasoning_enabled"), parse_mode="HTML")
+    else:
+        await message.answer(tr(lang, "reasoning_disabled"), parse_mode="HTML")
+
+
+@router.message(Command("savereasoning"))
+async def cmd_savereasoning(message: Message, session: AsyncSession):
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    user.safe_thinking = not user.safe_thinking
+    session.add(user)
+    await session.commit()
+    _invalidate_user_cache(message.from_user.id)
+
+    lang = _get_user_lang(user)
+    if user.safe_thinking:
+        await message.answer(tr(lang, "savereasoning_enabled"), parse_mode="HTML")
+    else:
+        await message.answer(tr(lang, "savereasoning_disabled"), parse_mode="HTML")
+
+
+# ── Квота и подписка ──────────────────────────────
+
+
+@router.message(Command("quota"))
+async def cmd_quota(message: Message, session: AsyncSession):
+    """Показывает статус квоты для системного провайдера."""
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    lang = _get_user_lang(user)
+
+    from services.system_provider import get_system_provider, get_quota_status
+    provider = await get_system_provider(session)
+    if not provider:
+        await message.answer(tr(lang, "system_no_provider"))
+        return
+
+    status = await get_quota_status(session, user.id, provider.id, lang=lang)
+    text = (
+        f"{tr(lang, 'quota_title')}\n"
+        f"{tr(lang, 'quota_used', used=status['used'], limit=status['limit'])}\n"
+        f"{tr(lang, 'quota_remaining', remaining=status['remaining'])}\n"
+        f"{tr(lang, 'quota_reset_in', time=status['reset_in'])}\n"
+    )
+    if status['has_subscription']:
+        text += tr(lang, 'quota_sub_active', date=status['subscription_expires'])
+    else:
+        text += tr(lang, 'quota_no_sub')
+
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("subscribe"))
+async def cmd_subscribe(message: Message, state: FSMContext, session: AsyncSession):
+    """Оформление подписки за Telegram Stars."""
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    lang = _get_user_lang(user)
+
+    from services.system_provider import (
+        get_system_provider, get_quota_status,
+        SUBSCRIPTION_PRICE_STARS, SUBSCRIPTION_DAYS,
+    )
+    provider = await get_system_provider(session)
+    if not provider:
+        await message.answer(tr(lang, "system_no_provider"))
+        return
+
+    status = await get_quota_status(session, user.id, provider.id, lang=lang)
+    has_sub = status.get("has_subscription")
+    expires = status.get("subscription_expires")
+
+    if has_sub and expires:
+        await message.answer(
+            tr(lang, "subscribe_active", date=expires)
+        )
+        return
+
+    prices = [LabeledPrice(label=tr(lang, "subscribe_invoice_title"), amount=SUBSCRIPTION_PRICE_STARS)]
+    await message.answer_invoice(
+        title=tr(lang, "subscribe_invoice_title"),
+        description=tr(lang, "subscribe_invoice_desc", days=SUBSCRIPTION_DAYS),
+        provider_token="",  # для Telegram Stars оставляем пустым
+        currency="XTR",  # Telegram Stars
+        prices=prices,
+        payload=f"sub:{user.id}:{provider.id}",
     )
 
 
-# ── Навигация ──────────────────────────────────────────────
+@router.pre_checkout_query()
+async def pre_checkout_handler(pre_checkout_q: PreCheckoutQuery, session: AsyncSession):
+    """Автоматически подтверждаем платёж."""
+    from aiogram.types import PreCheckoutQuery
+    await pre_checkout_q.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def successful_payment_handler(message: Message, session: AsyncSession):
+    """Активируем подписку после успешной оплаты."""
+    user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
+    lang = _get_user_lang(user)
+
+    from services.system_provider import get_system_provider, activate_subscription
+    provider = await get_system_provider(session)
+    if not provider:
+        return
+
+    await activate_subscription(session, user.id, provider.id)
+    await message.answer(tr(lang, "subscribe_activated"))
+
+
+# ── Навигация ──────────────────────────────────────
+
+
+@router.message(StateFilter(None), F.text.in_({"← Настройки", "← Settings"}))
+async def back_to_settings(message: Message, session: AsyncSession):
+    result = await session.execute(select(User).where(User.telegram_id == message.from_user.id))
+    user = result.scalar_one_or_none()
+    lang = _get_user_lang(user)
+    await message.answer(
+        tr(lang, "settings_title"),
+        parse_mode="HTML",
+        reply_markup=settings_menu(lang)
+    )
 
 
 @router.message(F.text.in_({"Назад", "Отмена", "Back", "Cancel"}))

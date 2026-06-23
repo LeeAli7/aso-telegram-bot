@@ -51,6 +51,33 @@ async def _retry_request(method: str, url: str, **kwargs) -> httpx.Response:
         raise last_exc
 
 
+# ────────────────────────────────────────────────────
+# Базовый системный промпт (неизменяемый)
+# ────────────────────────────────────────────────────
+BASE_SYSTEM_PROMPT = (
+    "Your name is Aso. You are a helpful AI assistant created by Ali.\n\n"
+    " FORMATTING RULES:\n"
+    "- For chemical formulas and math: use PLAIN TEXT with Unicode subscripts/superscripts (e.g. H₂SO₄, T₁/₂ = 10 years, ^14C, k₂/k₁)\n"
+    "- For simple formulas: write inline like 'A_total(t)' or 'k_2/k_1'\n"
+    "- NEVER use LaTeX $$ or $ delimiters — they are NOT supported\n"
+    "- NEVER use Markdown tables (| symbols) for formulas, fractions, or math expressions\n"
+    "- For data tables: use valid Markdown tables WITH separator line (|---|---|)\n"
+    "- Bold: **text**, Italic: *text*, Code: `code`\n"
+    "- DO NOT wrap individual symbols in | characters\n"
+)
+
+
+def _build_system_prompt(model: Model | None) -> str:
+    """Собирает финальный системный промпт: база + скрытый (для system) + пользовательский."""
+    prompt = BASE_SYSTEM_PROMPT
+    if model:
+        if model.system_prompt_hidden:
+            prompt += "\n\n" + model.system_prompt_hidden
+        if model.system_prompt:
+            prompt += "\n\n" + model.system_prompt
+    return prompt
+
+
 @dataclass
 class AIProvider:
     """Класс для работы с AI провайдером"""
@@ -236,15 +263,7 @@ async def send_message(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
         model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
-        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.\n\n"
-        "📌 FORMATTING RULES:\n"
-        "- For chemical formulas and math: use PLAIN TEXT with Unicode subscripts/superscripts (e.g. H₂SO₄, T₁/₂ = 10 years, ^14C, k₂/k₁)\n"
-        "- For simple formulas: write inline like 'A_total(t)' or 'k_2/k_1'\n"
-        "- NEVER use LaTeX $$ or $ delimiters — they are NOT supported\n"
-        "- NEVER use Markdown tables (| symbols) for formulas, fractions, or math expressions\n"
-        "- For data tables: use valid Markdown tables WITH separator line (|---|---|)\n"
-        "- Bold: **text**, Italic: *text*, Code: `code`\n"
-        "- DO NOT wrap individual symbols in | characters\n",
+        system_prompt=_build_system_prompt(m),
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
         lang=lang,
@@ -258,8 +277,8 @@ async def send_message(
             provider_id=provider.id,
             model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
             latency=latency,
-            status="error" if result.startswith("⚠️") else "success",
-            error_message=result if result.startswith("⚠️") else "",
+            status="error" if result.startswith("[!]") else "success",
+            error_message=result if result.startswith("[!]") else "",
         ))
     return result
 
@@ -281,15 +300,7 @@ async def send_message_stream(
         base_url=provider.base_url,
         api_key=provider.get_api_key(),
         model=m.model_name if m else (provider.active_model.model_name if provider.active_model else "unknown"),
-        system_prompt="Your name is Aso. You are a helpful AI assistant created by Ali.\n\n"
-        "📌 FORMATTING RULES:\n"
-        "- For chemical formulas and math: use PLAIN TEXT with Unicode subscripts/superscripts (e.g. H₂SO₄, T₁/₂ = 10 years, ^14C, k₂/k₁)\n"
-        "- For simple formulas: write inline like 'A_total(t)' or 'k_2/k_1'\n"
-        "- NEVER use LaTeX $$ or $ delimiters — they are NOT supported\n"
-        "- NEVER use Markdown tables (| symbols) for formulas, fractions, or math expressions\n"
-        "- For data tables: use valid Markdown tables WITH separator line (|---|---|)\n"
-        "- Bold: **text**, Italic: *text*, Code: `code`\n"
-        "- DO NOT wrap individual symbols in | characters\n",
+        system_prompt=_build_system_prompt(m),
         temperature=m.temperature if m else (provider.active_model.temperature if provider.active_model else 0.7),
         context_length=m.context_length if m else (provider.active_model.context_length if provider.active_model else 20),
         lang=lang,
@@ -300,7 +311,7 @@ async def send_message_stream(
     error_message = ""
     async for chunk in ai_provider.generate_response_stream(user_text, history):
         content = chunk[0] if chunk else ""
-        if content.startswith("⚠️"):
+        if content.startswith("[!]"):
             status = "error"
             error_message = content
         collected.append(content)

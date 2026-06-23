@@ -350,10 +350,10 @@ async def _retry_edit(msg, text, parse_mode="HTML", reply_markup=None, max_retri
     return False
 
 
-async def stream_pty(message, user_id: int, label: str = "▶️", lang: str = "ru"):
+async def stream_pty(message, user_id: int, label: str = "", lang: str = "ru"):
     """
     Стримит вывод процесса в сообщение Telegram.
-    Обновляет статус-мессадж в реальном времени с кнопкой ⏹ Остановить.
+    Обновляет статус-мессадж в реальном времени с кнопкой  Остановить.
     Завершается когда процесс умер или остановлен.
     """
     try:
@@ -386,7 +386,7 @@ async def _stream_pty_impl(message, user_id: int, label: str, lang: str = "ru"):
 
     stop_kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="⏹ " + tr(lang, "vibe_stop"), callback_data="vibe_stop_process")],
+            [InlineKeyboardButton(text=" " + tr(lang, "vibe_stop"), callback_data="vibe_stop_process")],
         ]
     )
 

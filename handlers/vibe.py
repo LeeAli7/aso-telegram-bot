@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete as sql_delete
 
 from database.models import User, Provider, Project, VibeSession
-from handlers.common import get_or_create_user, is_reasoning_enabled
+from handlers.common import get_or_create_user, is_reasoning_enabled, is_savereasoning_enabled
 from handlers.chat import get_active_provider, markdown_to_html, split_text, stream_and_display, async_send_chunks, _strip_tables
 from keyboards.menus import (
     main_menu, vibe_menu, vibe_coding_menu, back_menu,
@@ -53,12 +53,12 @@ router = Router()
 VIBE_SYSTEM_PROMPT = """Ты — опытный программист и архитектор ПО, помогающий пользователю создавать проекты.
 Ты имеешь ПОЛНЫЙ КОНТРОЛЬ над файлами проекта: можешь создавать, редактировать и удалять файлы.
 
-⚠️ ВАЖНОЕ ПРАВИЛО — библиотеки для Telegram-ботов:
+ ВАЖНОЕ ПРАВИЛО — библиотеки для Telegram-ботов:
 По умолчанию используй ТОЛЬКО aiogram 3.x (в проекте уже установлен aiogram 3.29.0).
 Библиотека python-telegram-bot (любой версии 20.x) НЕСОВМЕСТИМА с Python 3.13 — проекты с ней НЕ ЗАПУСТЯТСЯ.
 ЕСЛИ пользователь ЯВНО попросит использовать другую библиотеку — выполни его просьбу и предупреди о возможных проблемах с совместимостью.
 
-📝 ФОРМАТИРОВАНИЕ ОТВЕТОВ — используй Markdown-разметку:
+ ФОРМАТИРОВАНИЕ ОТВЕТОВ — используй Markdown-разметку:
 - **жирный** для заголовков и акцентов
 - `код` для имён файлов, команд, путей
 - ```код блоки``` для многострочного кода
@@ -69,7 +69,7 @@ VIBE_SYSTEM_PROMPT = """Ты — опытный программист и арх
 - --- для разделителей
 |- *курсив* для выделения
 |
-|⚠️ ФОРМУЛЫ И ИНДЕКСЫ:
+| ФОРМУЛЫ И ИНДЕКСЫ:
 |- НЕ ИСПОЛЬЗУЙ LaTeX ($, $$) — они НЕ поддерживаются
 |- НЕ ИСПОЛЬЗУЙ символы | для формул, дробей или мат. выражений
 |- Пиши индексы Юникодом: H₂SO₄, T₁/₂, k₂/k₁
@@ -662,7 +662,7 @@ async def vibe_file_action_cb(callback: CallbackQuery, session: AsyncSession):
             if result.exit_code == 0:
                 text += f"<pre>{(result.stdout or tr(user, 'vibe_empty_output'))[:2000]}</pre>"
             else:
-                text += f"❌ {tr(user, 'vibe_exit_code')} {result.exit_code}\n<pre>{(result.stderr or result.stdout)[:2000]}</pre>"
+                text += f" {tr(user, 'vibe_exit_code')} {result.exit_code}\n<pre>{(result.stderr or result.stdout)[:2000]}</pre>"
             await callback.message.answer(text, parse_mode="HTML")
 
 
@@ -824,7 +824,7 @@ def _cmd_for_file(filename: str, file_path: str) -> list[str]:
 
 
 async def _launch_pty(message: Message, user_id: int, chat_id: int,
-                       cmd: list[str], cwd: str, label: str = "▶️", desc: str = "", user=None) -> bool:
+                       cmd: list[str], cwd: str, label: str = "", desc: str = "", user=None) -> bool:
     """Запускает процесс (PTY на Unix, subprocess на Windows). Возвращает True если запущен."""
     try:
         start_pty(user_id, chat_id, cmd, cwd, label=desc or label)
@@ -842,7 +842,7 @@ async def _launch_pty(message: Message, user_id: int, chat_id: int,
     return True
 
 
-# ── ▶️ Запустить ──
+# ──  Запустить ──
 
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Запустить", "Run"}))
 async def vibe_run_prompt(message: Message, session: AsyncSession, state: FSMContext):
@@ -867,7 +867,7 @@ async def vibe_run_prompt(message: Message, session: AsyncSession, state: FSMCon
     await message.answer(tr(user, "vibe_choose_file"), reply_markup=vibe_run_inline(py_files, lang=user.language))
 
 
-# ── ⏹ Остановить ──
+# ──  Остановить ──
 
 @router.callback_query(F.data == "vibe_stop_process")
 async def vibe_stop_process_cb(callback: CallbackQuery, session: AsyncSession):
@@ -933,7 +933,7 @@ async def cmd_ps(message: Message, session: AsyncSession | None, state: FSMConte
 
 
 # ──────────────────────────────────────
-# 💻 Терминал (PTY, интерактивный)
+#  Терминал (PTY, интерактивный)
 # ──────────────────────────────────────
 
 @router.message(StateFilter(VibeMode.coding), F.text.in_({"Терминал", "Terminal"}))
@@ -1041,7 +1041,7 @@ async def terminal_execute(message: Message, session: AsyncSession, state: FSMCo
     if first_word in interactive_progs:
         launched = await _launch_pty(
             message, message.from_user.id, message.chat.id,
-            cmd, project_path, label="💻", desc=cmd_text, user=user
+            cmd, project_path, label="", desc=cmd_text, user=user
         )
         if launched:
                 await state.set_state(InteractiveSession.active)
@@ -1054,7 +1054,7 @@ async def terminal_execute(message: Message, session: AsyncSession, state: FSMCo
     else:
         await _launch_pty(
             message, message.from_user.id, message.chat.id,
-            cmd, project_path, label="💻", desc=cmd_text, user=user
+            cmd, project_path, label="", desc=cmd_text, user=user
         )
 
 
@@ -1095,7 +1095,7 @@ async def interactive_exit(message: Message, state: FSMContext, session: AsyncSe
     await message.answer(tr(user, "vibe_exit_interactive"), reply_markup=vibe_coding_menu(lang=user.language))
 
 
-@router.message(StateFilter(InteractiveSession.active), F.text.in_({"⌛ Активные", "⌛ Active", "Активные", "Active"}))
+@router.message(StateFilter(InteractiveSession.active), F.text.in_({" Активные", " Active", "Активные", "Active"}))
 async def interactive_active(message: Message, state: FSMContext):
     await cmd_ps(message, None, state)
 
@@ -1117,11 +1117,11 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         "Дерево файлов", "Скачать проект", "Файлы",
         "Запустить", "Терминал", "Активные",
         "Удалить проект", "Выйти из режима",
-        "Назад", "❌ Отмена",
+        "Назад", " Отмена",
         "File tree", "Download project", "Files",
         "Run", "Terminal", "Active",
         "Delete project", "Exit mode",
-        "Back", "❌ Cancel",
+        "Back", " Cancel",
     }
     if message.text in VIBE_MENU_TEXTS:
         return
@@ -1200,10 +1200,10 @@ async def vibe_chat(message: Message, session: AsyncSession, state: FSMContext):
         ):
             yield chunk
 
-    raw_reply, _ = await stream_and_display(message, _vibe_stream(), show_reasoning=is_reasoning_enabled(user))
+    raw_reply, _ = await stream_and_display(message, _vibe_stream(), show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user))
 
     # Если ответ — ошибка, не парсим файлы
-    if raw_reply.startswith("⚠️"):
+    if raw_reply.startswith("[!]"):
         await message.answer(raw_reply, reply_markup=vibe_coding_menu(user.language))
         return
 

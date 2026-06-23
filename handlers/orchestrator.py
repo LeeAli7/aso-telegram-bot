@@ -105,7 +105,7 @@ def _build_model_kb(
     kb = []
     for m in models:
         mark = "• " if m.id in selected_ids else ""
-        default_mark = " ⭐" if m.is_default else ""
+        default_mark = " " if m.is_default else ""
         kb.append([
             InlineKeyboardButton(
                 text=f"{mark}{m.model_name}{default_mark}",
@@ -170,7 +170,10 @@ async def orchestrator_show_models(callback: CallbackQuery, session: AsyncSessio
     lang = _get_user_lang(user)
 
     result = await session.execute(
-        select(DbProvider).where(DbProvider.id == provider_id, DbProvider.user_id == user.id)
+        select(DbProvider).where(
+            DbProvider.id == provider_id,
+            (DbProvider.user_id == user.id) | (DbProvider.is_system == True),
+        )
     )
     provider = result.scalar_one_or_none()
     if not provider:
@@ -180,7 +183,7 @@ async def orchestrator_show_models(callback: CallbackQuery, session: AsyncSessio
     models_result = await session.execute(
         select(Model).where(
             Model.provider_id == provider_id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         ).order_by(Model.is_default.desc(), Model.id)
     )
     models = list(models_result.scalars().all())
@@ -249,7 +252,7 @@ async def orchestrator_pick_model(callback: CallbackQuery, session: AsyncSession
     models_result = await session.execute(
         select(Model).where(
             Model.provider_id == provider_id,
-            Model.user_id == user.id,
+            (Model.user_id == user.id) | (Model.is_system == True),
         ).order_by(Model.is_default.desc(), Model.id)
     )
     models = list(models_result.scalars().all())
@@ -441,7 +444,7 @@ async def orchestrator_abort(callback: CallbackQuery, state: FSMContext):
 # Текстовые команды во время сравнения
 # ──────────────────────────────────────────────
 
-@router.message(StateFilter(OrchestratorMode.compare_active), F.text.in_({"❌ Выйти из сравнения", "❌ Exit comparison"}))
+@router.message(StateFilter(OrchestratorMode.compare_active), F.text.in_({" Выйти из сравнения", " Exit comparison"}))
 async def orchestrator_exit_text(message: Message, session: AsyncSession, state: FSMContext):
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = _get_user_lang(user)
@@ -596,8 +599,8 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
     lines = [tr(lang, "compare_results_title") + "\n"]
     for pair in compare_pairs:
         pid_key = f"{pair['provider'].id}:{pair['model'].id}"
-        provider_icons[pid_key] = "⏳"
-        lines.append(f"⏳ {pair['provider'].name} ({pair['model'].model_name})")
+        provider_icons[pid_key] = ""
+        lines.append(f" {pair['provider'].name} ({pair['model'].model_name})")
 
     status_msg = await message.answer(
         "\n".join(lines),
@@ -625,7 +628,7 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
             return (provider.id, provider.name, model.model_name, "", "cancelled")
         except Exception as e:
             logger.exception("Ошибка при запросе к %s (%s)", provider.name, model.model_name)
-            return (provider.id, provider.name, model.model_name, f"⚠️ {e}", "error")
+            return (provider.id, provider.name, model.model_name, f" {e}", "error")
 
     tasks: dict[str, asyncio.Task] = {}
     for pair in compare_pairs:
@@ -656,7 +659,7 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
                     completed_ids.add(pid_key)
                     pair = next(p for p in compare_pairs if f"{p['provider'].id}:{p['model'].id}" == pid_key)
                     results[pid_key] = (pair["provider"].id, pair["provider"].name, pair["model"].model_name, "", "cancelled")
-                    provider_icons[pid_key] = "⏹"
+                    provider_icons[pid_key] = ""
             break
 
         done, _ = await asyncio.wait(
@@ -675,17 +678,17 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
                     pk = f"{p['provider'].id}:{p['model'].id}"
                     if pk == pid_key:
                         results[pk] = (p["provider"].id, p["provider"].name, p["model"].model_name, resp_text, status)
-                        provider_icons[pk] = "✅" if status == "ok" else "❌"
+                        provider_icons[pk] = "" if status == "ok" else ""
                         break
 
         sb_lines = [tr(lang, "compare_results_progress").format(done=len(completed_ids), total=len(compare_pairs)) + "\n"]
         for pair in compare_pairs:
             pid_key = f"{pair['provider'].id}:{pair['model'].id}"
-            icon = provider_icons.get(pid_key, "⏳")
+            icon = provider_icons.get(pid_key, "")
             sb_lines.append(f"{icon} {pair['provider'].name} ({pair['model'].model_name})")
 
         elapsed = int(time.time() - start_time)
-        sb_lines.append(f"\n⏱ {elapsed}с")
+        sb_lines.append(f"\n {elapsed}с")
         try:
             await status_msg.edit_text("\n".join(sb_lines), parse_mode="HTML")
         except Exception:
@@ -697,7 +700,7 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
     header_lines = [f"<b>{fin_label}</b>\n"]
     for pair in compare_pairs:
         pid_key = f"{pair['provider'].id}:{pair['model'].id}"
-        icon = provider_icons.get(pid_key, "❌")
+        icon = provider_icons.get(pid_key, "")
         header_lines.append(f"{icon} {pair['provider'].name} ({pair['model'].model_name})")
 
     try:
@@ -722,13 +725,13 @@ async def orchestrator_compare(message: Message, session: AsyncSession, state: F
             for idx, chunk in enumerate(chunks):
                 prefix = (
                     f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📌 <b>{r[1]}</b> (<i>{r[2]}</i>)\n"
+                    f" <b>{r[1]}</b> (<i>{r[2]}</i>)\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 ) if idx == 0 else ""
                 await message.answer(f"{prefix}{chunk}", parse_mode="HTML")
         elif status == "error" and len(r) > 3:
             shown_any = True
-            await message.answer(f"❌ <b>{r[1]}</b> (<i>{r[2]}</i>) — {r[3]}")
+            await message.answer(f" <b>{r[1]}</b> (<i>{r[2]}</i>) — {r[3]}")
 
     if not shown_any:
         await message.answer(tr(lang, "compare_no_results"))

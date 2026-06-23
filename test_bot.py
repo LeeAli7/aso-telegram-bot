@@ -1,19 +1,19 @@
-"""Check if bot responds."""
-import re, json, urllib.request
+"""
+Sanity check: test if the bot responds to /start.
+Usage: BOT_TOKEN=xxx python3 test_bot.py
+"""
+import os, json, urllib.request
 
-with open(r'C:\Users\muham\Desktop\HermesProjects\z-isxod-bot-mirror\.env') as f:
-    for line in f:
-        m = re.match(r'BOT_TOKEN=(.+)', line.strip())
-        if m:
-            tok = m.group(1)
-            break
+token = os.environ.get("BOT_TOKEN")
+if not token:
+    print("Error: set BOT_TOKEN env var first")
+    exit(1)
 
-# Send /start to the bot
-data = json.dumps({'chat_id': 7311515527, 'text': '/start'}).encode()
+data = json.dumps({"chat_id": os.environ.get("TEST_CHAT_ID", "0"), "text": "/start"}).encode()
 req = urllib.request.Request(
-    f'https://api.telegram.org/bot{tok}/sendMessage',
+    f"https://api.telegram.org/bot{token}/sendMessage",
     data=data,
-    headers={'Content-Type': 'application/json'}
+    headers={"Content-Type": "application/json"},
 )
 r = urllib.request.urlopen(req, timeout=10)
-print('Result:', json.loads(r.read()))
+print("Result:", json.loads(r.read()))

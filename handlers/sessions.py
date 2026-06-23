@@ -32,9 +32,20 @@ PAGE_SIZE = 5
 
 
 async def get_active_provider(session: AsyncSession, user_id: int) -> Provider | None:
+    # Сначала ищем собственного провайдера пользователя
     result = await session.execute(
         select(Provider).where(
             Provider.user_id == user_id,
+            Provider.is_active == True
+        )
+    )
+    provider = result.scalar_one_or_none()
+    if provider:
+        return provider
+    # Если нет — проверяем активный системный провайдер
+    result = await session.execute(
+        select(Provider).where(
+            Provider.is_system == True,
             Provider.is_active == True
         )
     )
@@ -87,7 +98,7 @@ async def list_sessions(message: Message, session: AsyncSession):
         )
     except Exception as e:
         logger.exception("list_sessions error")
-        await message.answer(f"⚠️ {e}")
+        await message.answer(f" {e}")
 
 
 @router.callback_query(F.data.startswith("session_switch:"))
@@ -326,7 +337,7 @@ async def rename_session_finish(message: Message, session: AsyncSession, state: 
     except Exception as e:
         logger.exception("rename_session_finish error")
         try:
-            await message.answer(f"⚠️ {e}")
+            await message.answer(f" {e}")
         except Exception:
             pass
         data = await state.get_data()
@@ -339,7 +350,7 @@ async def rename_session_finish(message: Message, session: AsyncSession, state: 
 
 @router.callback_query(F.data.startswith("session_delete:"))
 async def delete_session_confirm_step(callback: CallbackQuery, session: AsyncSession):
-    """Показать подтверждение удаления сессии (🗑️ → подтверждение)."""
+    """Показать подтверждение удаления сессии ( → подтверждение)."""
     try:
         session_id = int(callback.data.split(":")[1])
         user = await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
@@ -479,4 +490,4 @@ async def cmd_rename(message: Message, session: AsyncSession):
             await message.answer(tr(user, "session_rename_failed"))
     except Exception as e:
         logger.exception("cmd_rename error")
-        await message.answer(f"⚠️ {e}")
+        await message.answer(f" {e}")

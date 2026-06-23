@@ -17,23 +17,61 @@ from aiogram.types import Message
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-from handlers.common import get_or_create_user, is_reasoning_enabled
+from database.models import Provider, Model
+
+from handlers.common import get_or_create_user, is_reasoning_enabled, is_savereasoning_enabled
 from handlers.chat import (
     get_history, save_messages,
     markdown_to_html, split_text, stream_and_send, async_send_chunks,
-    send_non_streaming_reply,
+    send_non_streaming_reply, clean_think_tags,
 )
 from services.multimodal import (
     download_as_base64, get_image_media_type,
     build_vision_payload, transcribe_voice,
-    read_document_content, send_vision_request,
-    resolve_modality_provider, MODALITY_MAP,
+    read_document_content, send_vision_request, send_vision_request_stream,
+    resolve_modality_endpoint, get_main_chat_model,
+    check_main_provider_capability, MODALITY_MAP,
 )
 from services.translations import tr, get_lang
 from services.ai_client import send_message, send_message_stream
 from states.vibe import VibeMode
 from keyboards.menus import vibe_menu
+
+
+# ─── TTS helper ────────────────────────────────────────────────
+
+
+async def _send_tts_voice(message: Message, text: str, tts_model, lang: str = "ru") -> None:
+    """Convert text to voice via TTS endpoint and send as voice message."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"{tts_model.provider.base_url.rstrip('/')}/audio/speech",
+                headers={
+                    "Authorization": f"Bearer {tts_model.provider.get_api_key()}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": tts_model.model_name,
+                    "input": text[:4096],
+                    "voice": "diana",
+                    "response_format": "wav",
+                },
+            )
+        if response.status_code == 200:
+            voice_bytes = response.content
+            from aiogram.types import BufferedInputFile
+            await message.answer_voice(
+                BufferedInputFile(voice_bytes, filename="response.ogg"),
+                caption=tr(lang, "tts_response_caption"),
+            )
+        else:
+            logger.warning("TTS request returned %d: %s", response.status_code, response.text[:200])
+    except Exception as e:
+        logger.warning("TTS failed: %s", e)
+
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -60,20 +98,11 @@ async def _download_media(bot, file_id, lang: str = "ru") -> tuple[bytes, str | 
 @router.message(F.photo, ~StateFilter(VibeMode.coding))
 async def handle_photo(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "photo")
-
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
-        )
-        return
-
-    await message.bot.send_chat_action(message.chat.id, "typing")
 
     if not message.photo:
         await message.answer(tr(lang, "failed_get_photo"))
@@ -81,32 +110,89 @@ async def handle_photo(message: Message, session: AsyncSession, state: FSMContex
     photo = message.photo[-1]
     img_bytes, error = await _download_media(message.bot, photo.file_id, lang)
     if error:
-        await message.answer(f"⚠️ {error}")
+        await message.answer(f" {error}")
         return
-
     b64 = base64.b64encode(img_bytes).decode('utf-8')
     caption = message.caption or tr(lang, "mm_default_photo_prompt")
 
-    history = await get_history(session, user.id, model.provider.id, model.context_length)
-    history_dicts = [{"role": m.role, "content": m.content} for m in history]
+    # ── Phase 1: Try main provider directly ───────────────
+    main_chat = await get_main_chat_model(session, user.id)
+    if main_chat:
+        main_provider, main_model = main_chat
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+        history_dicts = [{"role": m.role, "content": m.content} for m in history]
+        vision_messages = build_vision_payload(history_dicts, caption, b64, "image/jpeg")
 
-    vision_messages = build_vision_payload(history_dicts, caption, b64, "image/jpeg")
+        stream_gen = send_vision_request_stream(
+            provider_base_url=main_provider.base_url,
+            provider_api_key=main_provider.get_api_key(),
+            model=main_model.model_name,
+            system_prompt=main_model.system_prompt or "",
+            messages=vision_messages,
+            temperature=main_model.temperature,
+            lang=lang,
+        )
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[Фото] {caption}", reply)
+            return
 
-    status_msg = await message.answer(tr(lang, "analyzing_image"), parse_mode="HTML")
+    # ── Phase 2: Try specialised vision model ─────────────
+    vision_model = await resolve_modality_endpoint(session, user.id, "photo")
+    if vision_model:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                {"type": "text", "text": f"Describe what you see in this image concisely. User's question: {caption}"},
+            ]
+        }]
+        status_msg = await message.answer(tr(lang, "analyzing_image"), parse_mode="HTML")
+        description = await send_vision_request(
+            provider_base_url=vision_model.provider.base_url,
+            provider_api_key=vision_model.provider.get_api_key(),
+            model=vision_model.model_name,
+            system_prompt="",
+            messages=vision_messages,
+            temperature=0.3,
+            lang=lang,
+        )
+        if description.startswith("[!]"):
+            await send_non_streaming_reply(status_msg, description)
+            return
+        await status_msg.delete()
 
-    reply = await send_vision_request(
-        provider_base_url=model.provider.base_url,
-        provider_api_key=model.get_api_key(),
-        model=model.model_name,
-        system_prompt=model.system_prompt or "",
-        messages=vision_messages,
-        temperature=model.temperature,
+        # Clean <think> tags from description before passing to main provider
+        clean_desc = description
+        if '<think>' in clean_desc:
+            import re as _re
+            clean_desc = _re.sub(r'<think>.*?</think>', '', clean_desc, flags=_re.DOTALL).strip()
+
+        main_chat = await get_main_chat_model(session, user.id)
+        if not main_chat:
+            await message.answer(tr(lang, "no_active_provider"))
+            return
+        main_provider, main_model = main_chat
+        user_prompt = (
+            f"[Image description: {clean_desc}]\n\n"
+            f"User's question: {caption}"
+        )
+        history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+        stream_gen = send_message_stream(main_provider, history, user_prompt, model=main_model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(
+                session, user.id, main_provider.id,
+                f"[Фото] {caption} | Vision: {description[:200]}", reply
+            )
+        return
+
+    # ── Nothing works ─────────────────────────────────────
+    await message.answer(
+        tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
     )
-
-    if not reply.startswith("⚠️"):
-        await save_messages(session, user.id, model.provider.id, f"[Фото] {caption}", reply)
-
-    await send_non_streaming_reply(status_msg, reply)
 
 
 # ──────────────────────────────────────
@@ -116,49 +202,75 @@ async def handle_photo(message: Message, session: AsyncSession, state: FSMContex
 @router.message(F.voice, ~StateFilter(VibeMode.coding))
 async def handle_voice(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "voice")
 
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_stt"))
+    # ── Phase 1: Transcribe ──────────────────────────
+    # Try main provider STT first, then fall back to specialised
+    main_stt = await check_main_provider_capability(session, user.id, "stt")
+    if main_stt:
+        main_prov, main_mod = main_stt
+        transcript = await transcribe_voice(
+            bot=message.bot,
+            voice=message.voice,
+            provider_base_url=main_prov.base_url,
+            provider_api_key=main_prov.get_api_key(),
+            model=main_mod.model_name,
+            lang=lang,
         )
-        return
+    else:
+        stt_model = await resolve_modality_endpoint(session, user.id, "stt")
+        if stt_model:
+            transcript = await transcribe_voice(
+                bot=message.bot,
+                voice=message.voice,
+                provider_base_url=stt_model.provider.base_url,
+                provider_api_key=stt_model.provider.get_api_key(),
+                model=stt_model.model_name,
+                lang=lang,
+            )
+        else:
+            await message.answer(
+                tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_stt"))
+            )
+            return
 
-    await message.bot.send_chat_action(message.chat.id, "typing")
-
-    transcript = await transcribe_voice(
-        bot=message.bot,
-        voice=message.voice,
-        provider_base_url=model.provider.base_url,
-        provider_api_key=model.get_api_key(),
-        lang=lang,
-    )
-
-    if transcript.startswith("⚠️"):
+    if transcript.startswith("[!]"):
         await message.answer(
             f"{transcript}\n\n"
             + tr(lang, "whisper_unavailable")
         )
         return
 
+    # Show user the transcript
     await message.answer(
         tr(lang, "transcription_label") + " " + transcript,
         parse_mode="HTML"
     )
     await asyncio.sleep(0.3)
+
+    # ── Phase 2: Chat response via MAIN provider ─────
+    main_chat = await get_main_chat_model(session, user.id)
+    if not main_chat:
+        await message.answer(tr(lang, "no_active_provider"))
+        return
+
+    main_provider, main_model = main_chat
     await message.bot.send_chat_action(message.chat.id, "typing")
+    history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+    stream_gen = send_message_stream(main_provider, history, transcript, model=main_model, lang=lang)
+    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
 
-    history = await get_history(session, user.id, model.provider.id, model.context_length)
-    stream_gen = send_message_stream(model.provider, history, transcript, model=model, lang=lang)
-    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
+    if not reply.startswith("[!]"):
+        await save_messages(session, user.id, main_provider.id, f"[Голосовое] {transcript}", reply)
 
-    if not reply.startswith("⚠️"):
-        await save_messages(session, user.id, model.provider.id, f"[Голосовое] {transcript}", reply)
+        # ── Optional: TTS voice reply ─────────────────
+        tts_model = await resolve_modality_endpoint(session, user.id, "tts")
+        if tts_model:
+            await _send_tts_voice(message, reply, tts_model, lang)
 
 
 # ──────────────────────────────────────
@@ -168,54 +280,90 @@ async def handle_voice(message: Message, session: AsyncSession, state: FSMContex
 @router.message(F.animation, ~StateFilter(VibeMode.coding))
 async def handle_animation(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "animation")
-
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
-        )
-        return
-
-    await message.bot.send_chat_action(message.chat.id, "typing")
 
     anim = message.animation
     img_bytes, error = await _download_media(message.bot, anim.file_id, lang)
     if error:
-        await message.answer(f"⚠️ {error}")
+        await message.answer(f" {error}")
         return
-
     b64 = base64.b64encode(img_bytes).decode('utf-8')
     media_type = anim.mime_type or "video/mp4"
     caption = message.caption or tr(lang, "mm_default_animation_prompt")
 
-    status_msg = await message.answer(tr(lang, "analyzing_animation"), parse_mode="HTML")
+    # ── Phase 1: Try main provider directly ───────────────
+    main_chat = await get_main_chat_model(session, user.id)
+    if main_chat:
+        main_provider, main_model = main_chat
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
+                {"type": "text", "text": caption},
+            ]
+        }]
+        stream_gen = send_vision_request_stream(
+            provider_base_url=main_provider.base_url,
+            provider_api_key=main_provider.get_api_key(),
+            model=main_model.model_name,
+            system_prompt=main_model.system_prompt or "",
+            messages=vision_messages,
+            temperature=main_model.temperature,
+            lang=lang,
+        )
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[GIF] {caption}", reply)
+            return
 
-    vision_messages = [{
-        "role": "user",
-        "content": [
-            {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
-            {"type": "text", "text": caption},
-        ]
-    }]
+    # ── Phase 2: Try specialised vision model ─────────────
+    vision_model = await resolve_modality_endpoint(session, user.id, "photo")
+    if vision_model:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
+                {"type": "text", "text": f"Describe what you see in this animation concisely. User's question: {caption}"},
+            ]
+        }]
+        status_msg = await message.answer(tr(lang, "analyzing_animation"), parse_mode="HTML")
+        description = await send_vision_request(
+            provider_base_url=vision_model.provider.base_url,
+            provider_api_key=vision_model.provider.get_api_key(),
+            model=vision_model.model_name,
+            system_prompt="",
+            messages=vision_messages,
+            temperature=0.3,
+            lang=lang,
+        )
+        if description.startswith("[!]"):
+            await send_non_streaming_reply(status_msg, description)
+            return
+        await status_msg.delete()
 
-    reply = await send_vision_request(
-        provider_base_url=model.provider.base_url,
-        provider_api_key=model.get_api_key(),
-        model=model.model_name,
-        system_prompt=model.system_prompt or "",
-        messages=vision_messages,
-        temperature=model.temperature,
+        main_chat = await get_main_chat_model(session, user.id)
+        if not main_chat:
+            await message.answer(tr(lang, "no_active_provider"))
+            return
+        main_provider, main_model = main_chat
+        user_prompt = f"[Animation description: {description}]\n\nUser's question: {caption}"
+        history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+        stream_gen = send_message_stream(main_provider, history, user_prompt, model=main_model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[Видео] {caption} | Vision: {description[:200]}", reply)
+        return
+
+    # ── Nothing works ─────────────────────────────────────
+    await message.answer(
+        tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
     )
-
-    if not reply.startswith("⚠️"):
-        await save_messages(session, user.id, model.provider.id, f"[GIF] {caption}", reply)
-
-    await send_non_streaming_reply(status_msg, reply)
 
 
 # ──────────────────────────────────────
@@ -225,36 +373,32 @@ async def handle_animation(message: Message, session: AsyncSession, state: FSMCo
 @router.message(F.video, ~StateFilter(VibeMode.coding))
 async def handle_video(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "video")
-
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
-        )
-        return
-
-    await message.bot.send_chat_action(message.chat.id, "typing")
 
     video = message.video
     caption = message.caption or ""
-
     video_bytes, error = await _download_media(message.bot, video.file_id, lang)
     if error:
-        await message.answer(f"⚠️ {error}")
+        await message.answer(f" {error}")
         return
 
-    if len(video_bytes) <= 15 * 1024 * 1024:
-        b64 = base64.b64encode(video_bytes).decode('utf-8')
-        media_type = video.mime_type or "video/mp4"
+    if len(video_bytes) > 15 * 1024 * 1024:
+        await message.answer(tr(lang, "video_too_large"))
+        return
+
+    b64 = base64.b64encode(video_bytes).decode('utf-8')
+    media_type = video.mime_type or "video/mp4"
+
+    # ── Phase 1: Try main provider directly ───────────────
+    main_chat = await get_main_chat_model(session, user.id)
+    if main_chat:
+        main_provider, main_model = main_chat
+        await message.bot.send_chat_action(message.chat.id, "typing")
         prompt = caption or tr(lang, "mm_default_video_prompt")
-
-        status_msg = await message.answer(tr(lang, "analyzing_video"), parse_mode="HTML")
-
         vision_messages = [{
             "role": "user",
             "content": [
@@ -262,23 +406,63 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
                 {"type": "text", "text": prompt},
             ]
         }]
-
-        reply = await send_vision_request(
-            provider_base_url=model.provider.base_url,
-            provider_api_key=model.get_api_key(),
-            model=model.model_name,
-            system_prompt=model.system_prompt or "",
+        stream_gen = send_vision_request_stream(
+            provider_base_url=main_provider.base_url,
+            provider_api_key=main_provider.get_api_key(),
+            model=main_model.model_name,
+            system_prompt=main_model.system_prompt or "",
             messages=vision_messages,
-            temperature=model.temperature,
+            temperature=main_model.temperature,
+            lang=lang,
         )
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[Видео] {caption}", reply)
+            return
 
-        if not reply.startswith("⚠️"):
-            await save_messages(session, user.id, model.provider.id, f"[Видео] {caption}", reply)
-    else:
-        await message.answer(tr(lang, "video_too_large"))
+    # ── Phase 2: Try specialised vision model ─────────────
+    vision_model = await resolve_modality_endpoint(session, user.id, "video")
+    if vision_model:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
+                {"type": "text", "text": f"Describe what you see in this video concisely. User's question: {caption}"},
+            ]
+        }]
+        status_msg = await message.answer(tr(lang, "analyzing_video"), parse_mode="HTML")
+        description = await send_vision_request(
+            provider_base_url=vision_model.provider.base_url,
+            provider_api_key=vision_model.provider.get_api_key(),
+            model=vision_model.model_name,
+            system_prompt="",
+            messages=vision_messages,
+            temperature=0.3,
+            lang=lang,
+        )
+        if description.startswith("[!]"):
+            await send_non_streaming_reply(status_msg, description)
+            return
+        await status_msg.delete()
+
+        main_chat = await get_main_chat_model(session, user.id)
+        if not main_chat:
+            await message.answer(tr(lang, "no_active_provider"))
+            return
+        main_provider, main_model = main_chat
+        user_prompt = f"[Video description: {description}]\n\nUser's question: {caption}"
+        history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+        stream_gen = send_message_stream(main_provider, history, user_prompt, model=main_model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[Видео] {caption} | Vision: {description[:200]}", reply)
         return
 
-    await send_non_streaming_reply(status_msg, reply)
+    # ── Nothing works ─────────────────────────────────────
+    await message.answer(
+        tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
+    )
 
 
 # ──────────────────────────────────────
@@ -288,52 +472,89 @@ async def handle_video(message: Message, session: AsyncSession, state: FSMContex
 @router.message(F.video_note, ~StateFilter(VibeMode.coding))
 async def handle_video_note(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model = await resolve_modality_provider(session, user.id, "video_note")
-
-    if not model:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
-        )
-        return
-
-    await message.bot.send_chat_action(message.chat.id, "typing")
 
     video_note = message.video_note
     img_bytes, error = await _download_media(message.bot, video_note.file_id, lang)
     if error:
-        await message.answer(f"⚠️ {error}")
+        await message.answer(f" {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
 
-    status_msg = await message.answer(tr(lang, "analyzing_video_note"), parse_mode="HTML")
+    # ── Phase 1: Try main provider directly ───────────────
+    main_chat = await get_main_chat_model(session, user.id)
+    if main_chat:
+        main_provider, main_model = main_chat
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:video/mp4;base64,{b64}"}},
+                {"type": "text", "text": tr(lang, "mm_default_video_note_prompt")},
+            ]
+        }]
+        stream_gen = send_vision_request_stream(
+            provider_base_url=main_provider.base_url,
+            provider_api_key=main_provider.get_api_key(),
+            model=main_model.model_name,
+            system_prompt=main_model.system_prompt or "",
+            messages=vision_messages,
+            temperature=main_model.temperature,
+            lang=lang,
+        )
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, "[Видеосообщение]", reply)
+            return
 
-    vision_messages = [{
-        "role": "user",
-        "content": [
-            {"type": "image_url", "image_url": {"url": f"data:video/mp4;base64,{b64}"}},
-            {"type": "text", "text": tr(lang, "mm_default_video_note_prompt")},
-        ]
-    }]
+    # ── Phase 2: Try specialised vision model ─────────────
+    vision_model = await resolve_modality_endpoint(session, user.id, "video")
+    if vision_model:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        vision_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:video/mp4;base64,{b64}"}},
+                {"type": "text", "text": "Describe what you see in this video message concisely."},
+            ]
+        }]
+        status_msg = await message.answer(tr(lang, "analyzing_video_note"), parse_mode="HTML")
+        description = await send_vision_request(
+            provider_base_url=vision_model.provider.base_url,
+            provider_api_key=vision_model.provider.get_api_key(),
+            model=vision_model.model_name,
+            system_prompt="",
+            messages=vision_messages,
+            temperature=0.3,
+            lang=lang,
+        )
+        if description.startswith("[!]"):
+            await send_non_streaming_reply(status_msg, description)
+            return
+        await status_msg.delete()
 
-    reply = await send_vision_request(
-        provider_base_url=model.provider.base_url,
-        provider_api_key=model.get_api_key(),
-        model=model.model_name,
-        system_prompt=model.system_prompt or "",
-        messages=vision_messages,
-        temperature=model.temperature,
+        main_chat = await get_main_chat_model(session, user.id)
+        if not main_chat:
+            await message.answer(tr(lang, "no_active_provider"))
+            return
+        main_provider, main_model = main_chat
+        user_prompt = f"[Video message description: {description}]"
+        history = await get_history(session, user.id, main_provider.id, main_model.context_length)
+        stream_gen = send_message_stream(main_provider, history, user_prompt, model=main_model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=lang)
+        if not reply.startswith("[!]"):
+            await save_messages(session, user.id, main_provider.id, f"[Видеосообщение] | Vision: {description[:200]}", reply)
+        return
+
+    # ── Nothing works ─────────────────────────────────────
+    await message.answer(
+        tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_video"))
     )
-
-    if not reply.startswith("⚠️"):
-        await save_messages(session, user.id, model.provider.id, "[Видеосообщение]", reply)
-
-    await send_non_streaming_reply(status_msg, reply)
 
 
 # ──────────────────────────────────────
@@ -343,7 +564,7 @@ async def handle_video_note(message: Message, session: AsyncSession, state: FSMC
 @router.message(F.document, ~StateFilter(VibeMode.coding))
 async def handle_document(message: Message, session: AsyncSession, state: FSMContext):
     current_state = await state.get_state()
-    if current_state is not None and current_state != VibeMode.coding:
+    if current_state == VibeMode.coding:
         return
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
@@ -352,7 +573,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
     # Используем активную модель основного провайдера (без модальности)
     provider_result = await session.execute(
         select(Provider).where(
-            Provider.user_id == user.id,
+            (Provider.user_id == user.id) | (Provider.is_system == True),
             Provider.is_active == True,
         )
     )
@@ -385,9 +606,9 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
 
         history = await get_history(session, user.id, model.provider.id, model.context_length)
         stream_gen = send_message_stream(model.provider, history, user_prompt, model=model, lang=lang)
-        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
 
-        if not reply.startswith("⚠️"):
+        if not reply.startswith("[!]"):
             await save_messages(session, user.id, model.provider.id, f"[Файл: {file_name}] {caption}", reply)
 
     elif file_type == 'image':
@@ -409,7 +630,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
             temperature=model.temperature,
         )
 
-        if not reply.startswith("⚠️"):
+        if not reply.startswith("[!]"):
             await save_messages(session, user.id, model.provider.id, f"[Изображение: {file_name}] {caption}", reply)
 
         await send_non_streaming_reply(status_msg, reply)
@@ -444,7 +665,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
             temperature=model.temperature,
         )
 
-        if not reply.startswith("⚠️"):
+        if not reply.startswith("[!]"):
             await save_messages(session, user.id, model.provider.id, f"[Видео: {file_name}] {caption}", reply)
 
         await send_non_streaming_reply(status_msg, reply)
@@ -470,7 +691,7 @@ async def handle_document(message: Message, session: AsyncSession, state: FSMCon
                 history = await get_history(session, user.id, model.provider.id, model.context_length)
                 reply = await send_message(model.provider, history, user_text, model=model, lang=lang)
 
-                if not reply.startswith("⚠️"):
+                if not reply.startswith("[!]"):
                     await save_messages(session, user.id, model.provider.id, f"[Аудио: {file_name}]", reply)
 
                 html_reply = markdown_to_html(reply)
@@ -502,13 +723,6 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model_obj = await resolve_modality_provider(session, user.id, "photo")
-
-    if not model_obj:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
-        )
-        return
 
     vibe_sesh = await get_vibe_session(session, user.id)
     if not vibe_sesh or not vibe_sesh.active_project:
@@ -520,6 +734,18 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
         await message.answer(tr(lang, "vibe_project_not_found"))
         return
 
+    # ── Phase 1: Get vision model ───────────────────
+    vision_model = await resolve_modality_endpoint(session, user.id, "photo")
+    if not vision_model:
+        main_cap = await check_main_provider_capability(session, user.id, "photo")
+        if main_cap:
+            vision_model = main_cap[1]
+        else:
+            await message.answer(
+                tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_vision"))
+            )
+            return
+
     await message.bot.send_chat_action(message.chat.id, "typing")
 
     photo = message.photo[-1]
@@ -527,7 +753,7 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
 
     img_bytes, error = await _download_media(message.bot, photo.file_id, lang)
     if error:
-        await message.answer(f"⚠️ {error}")
+        await message.answer(f" {error}")
         return
 
     b64 = base64.b64encode(img_bytes).decode('utf-8')
@@ -553,12 +779,12 @@ async def vibe_handle_photo(message: Message, session: AsyncSession, state: FSMC
     }]
 
     reply = await send_vision_request(
-        provider_base_url=model_obj.provider.base_url,
-        provider_api_key=model_obj.get_api_key(),
-        model=model_obj.model_name,
+        provider_base_url=vision_model.provider.base_url,
+        provider_api_key=vision_model.provider.get_api_key(),
+        model=vision_model.model_name,
         system_prompt=system_prompt,
         messages=vision_messages,
-        temperature=model_obj.temperature,
+        temperature=0.3,
         lang=lang,
     )
 
@@ -585,39 +811,58 @@ async def vibe_handle_voice(message: Message, session: AsyncSession, state: FSMC
 
     user = await get_or_create_user(session, message.from_user.id, message.from_user.username)
     lang = get_lang(user)
-    model_obj = await resolve_modality_provider(session, user.id, "voice")
-
-    if not model_obj:
-        await message.answer(
-            tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_stt"))
-        )
-        return
 
     vibe_sesh = await get_vibe_session(session, user.id)
     if not vibe_sesh or not vibe_sesh.active_project:
         await message.answer(tr(lang, "vibe_no_active_project"))
         return
 
-    await message.bot.send_chat_action(message.chat.id, "typing")
+    # ── Phase 1: Transcribe ──────────────────────────
+    stt_model = await resolve_modality_endpoint(session, user.id, "stt")
+    if stt_model:
+        transcript = await transcribe_voice(
+            bot=message.bot,
+            voice=message.voice,
+            provider_base_url=stt_model.provider.base_url,
+            provider_api_key=stt_model.provider.get_api_key(),
+            model=stt_model.model_name,
+            lang=lang,
+        )
+    else:
+        main_chat = await get_main_chat_model(session, user.id)
+        if main_chat and main_chat[1].supports_stt:
+            main_prov, main_mod = main_chat
+            transcript = await transcribe_voice(
+                bot=message.bot,
+                voice=message.voice,
+                provider_base_url=main_prov.base_url,
+                provider_api_key=main_prov.get_api_key(),
+                model=main_mod.model_name,
+                lang=lang,
+            )
+        else:
+            await message.answer(
+                tr(lang, "multimodal_not_supported", modality=tr(lang, "modality_stt"))
+            )
+            return
 
-    transcript = await transcribe_voice(
-        bot=message.bot,
-        voice=message.voice,
-        provider_base_url=model_obj.provider.base_url,
-        provider_api_key=model_obj.get_api_key(),
-        lang=lang,
-    )
-
-    if transcript.startswith("⚠️"):
+    if transcript.startswith("[!]"):
         await message.answer(f"{transcript}")
         return
 
     await message.answer(tr(lang, "transcription_label") + " " + transcript, parse_mode="HTML")
     await asyncio.sleep(0.3)
-    await message.bot.send_chat_action(message.chat.id, "typing")
 
+    #  Phase 2: Vibe model responds (main provider's vibe context)
+    await message.bot.send_chat_action(message.chat.id, "typing")
     history = await load_history(session, vibe_sesh.id)
-    stream_gen = send_message_stream(model_obj.provider, history, transcript, model=model_obj, lang=lang)
-    reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), lang=user.language or "ru")
+    main_chat = await get_main_chat_model(session, user.id)
+    if main_chat:
+        main_provider, main_model = main_chat
+        stream_gen = send_message_stream(main_provider, history, transcript, model=main_model, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
+    else:
+        stream_gen = send_message_stream(None, history, transcript, lang=lang)
+        reply, _ = await stream_and_send(message, stream_gen, show_reasoning=is_reasoning_enabled(user), save_reasoning=is_savereasoning_enabled(user), lang=user.language or "ru")
 
     await save_history(session, vibe_sesh.id, f"[Голосовое] {transcript}", reply)

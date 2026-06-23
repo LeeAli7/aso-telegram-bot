@@ -127,6 +127,13 @@ async def migrate_database():
                 "users.show_reasoning"
             )
 
+            # 11. Поле safe_thinking для пользователей
+            logger.info("Adding safe_thinking column to users table...")
+            await _safe_alter(
+                "ALTER TABLE users ADD COLUMN safe_thinking BOOLEAN DEFAULT FALSE",
+                "users.safe_thinking"
+            )
+
             await session.commit()
             logger.info("Migration completed successfully!")
             

@@ -31,9 +31,9 @@ async def cmd_stat(message: Message, session: AsyncSession):
         f"Активных пользователей: <b>{active_users}</b>\n"
         f"Всего запросов: <b>{stats['total_requests']}</b>\n"
         f"Ошибок: <b>{errors}</b>\n"
-        f"🔤 Токенов in: <b>{stats['total_tokens_in']:,}</b>\n"
-        f"🔤 Токенов out: <b>{stats['total_tokens_out']:,}</b>\n"
-        f"💰 Стоимость: <b>${cost_usd:.6f}</b>\n"
-        f"⏱ Средняя задержка: <b>{avg_latency:.2f}с</b>"
+        f" Токенов in: <b>{stats['total_tokens_in']:,}</b>\n"
+        f" Токенов out: <b>{stats['total_tokens_out']:,}</b>\n"
+        f" Стоимость: <b>${cost_usd:.6f}</b>\n"
+        f" Средняя задержка: <b>{avg_latency:.2f}с</b>"
     )
     await message.answer(text, parse_mode="HTML")

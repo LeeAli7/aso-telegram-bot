@@ -53,7 +53,7 @@ def parse_ai_response(response: str, project_path: str = "", lang: str = "ru") -
                 file_to_delete = parts[1].strip()
                 if delete_file(str(root), file_to_delete):
                     created_files.append(f"[удалён] {file_to_delete}")
-                    text_parts.append(f"🗑 <code>{file_to_delete}</code> — удалён")
+                    text_parts.append(f" <code>{file_to_delete}</code> — удалён")
                 else:
                     text_parts.append(tr(lang, "vibe_delete_file_not_found", file=file_to_delete))
             else:
